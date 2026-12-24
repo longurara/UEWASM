@@ -973,6 +973,7 @@ static void ps_value(CPU* c)
 {
     /* PROPVARIANT: type, then the value at 8 (a VT_BLOB's size there and its pointer after it) */
     uint64_t key = A2, pv = A3;
+    if (host_query_flag("audiodebug")) host_log("[psval] k0=%08x k4=%x k6=%x pid=%u", (unsigned)LD32(key), (unsigned)LD16(key + 4), (unsigned)LD16(key + 6), (unsigned)LD32(key + 16));
     memset(G2H(pv), 0, 8 + 2 * GP);
     if (iid_eq(key, PKEY_FriendlyName) && LD32(key + 16) == 14) {
         ST16(pv, 31);

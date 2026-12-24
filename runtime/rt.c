@@ -397,6 +397,21 @@ static void build_fn_hash(void)
     }
 }
 
+/* game-specific replacements for lifted functions (see hle_gamehooks.c): checked before the lifted table */
+typedef struct { uint64_t addr; GuestFn fn; } RtHook;
+static RtHook rt_hooks[16];
+static int rt_nhooks;
+void rt_set_hook(uint64_t addr, GuestFn fn)
+{
+    if (rt_nhooks < (int)(sizeof rt_hooks / sizeof rt_hooks[0])) { rt_hooks[rt_nhooks].addr = addr; rt_hooks[rt_nhooks].fn = fn; rt_nhooks++; }
+    else host_log("[hook] table full, %llx ignored", (unsigned long long)addr);
+}
+static GuestFn hook_fn(uint64_t t)
+{
+    for (int i = 0; i < rt_nhooks; i++) if (rt_hooks[i].addr == t) return rt_hooks[i].fn;
+    return NULL;
+}
+
 static const FnEntry* find_fn(uint64_t t)
 {
     if (fn_hash) {
@@ -796,6 +811,7 @@ static void jump_slow(CPU* c) { rt_call(c, jump_pending); }
 static GuestFn lookup_fn(uint64_t t)
 {
     if (t < IMAGE_LO || t >= IMAGE_HI) return NULL;
+    { GuestFn hf = hook_fn(t); if (hf) return hf; }
 #ifndef UEW_THREADS
     static struct { uint64_t a; GuestFn f; } jc[65536];
     size_t k = (size_t)((t * 0x9E3779B97F4A7C15ull) >> 48);
@@ -1494,6 +1510,7 @@ static int load_image(const char* path)
 uint64_t g_teb, g_peb, g_exe_base;
 
 void hle_vpx_init(void);
+void uew_game_hooks(void);
 static const ModuleInfo* main_exe;
 #if defined(UEW_THREADS) && defined(UEW_WEBGPU)
 void* gpu_wgpu_backend(void);
@@ -1547,6 +1564,7 @@ int rt_main(int argc, char** argv, const char* image_path)
     c->gsbase = g_teb;
     hle_init(argc, argv);
     hle_vpx_init();
+    uew_game_hooks();
     R(4) = (stack + stack_size - 64) & ~15ull;
     main_exe = exe;
 #if defined(UEW_THREADS) && defined(UEW_WEBGPU)
