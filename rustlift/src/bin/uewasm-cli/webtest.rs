@@ -26,13 +26,23 @@ const PROBE: &str = r#"
 
 const FATAL: &[&str] = &["abort(", "out of memory", "runtimeerror", "uncaught", "failed to compile", "webgl context lost", "exception thrown"];
 
-pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &str, press: &str, init: &str) -> Res<Value> {
+pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &str, press: &str, click: &str, init: &str) -> Res<Value> {
     let mut keys = vec![];
     for p in press.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         let (t, k) = p.split_once(':').ok_or(format!("--press: {p} is not seconds:key"))?;
         keys.push((t.parse::<f64>().map_err(|_| format!("--press: bad time {t}"))?, key_info(k)?));
     }
     keys.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut clicks = vec![];
+    for p in click.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let f: Vec<&str> = p.split(':').collect();
+        if f.len() != 3 { return Err(format!("--click: {p} is not seconds:x:y")); }
+        let t = f[0].parse::<f64>().map_err(|_| format!("--click: bad time {}", f[0]))?;
+        let x = f[1].parse::<f64>().map_err(|_| format!("--click: bad x {}", f[1]))?;
+        let y = f[2].parse::<f64>().map_err(|_| format!("--click: bad y {}", f[2]))?;
+        clicks.push((t, x, y));
+    }
+    clicks.sort_by(|a, b| b.0.total_cmp(&a.0));
     let build_dir = std::fs::canonicalize(build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
     let read = |p: &Path| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     // a build folder's web/ beside the options it was built with (renderer: WebGPU needs its browser flags)
@@ -65,6 +75,17 @@ pub fn run(build_dir: &Path, seconds: u64, report_dir: Option<&Path>, query: &st
                 }
                 page.key(&mut b, key, code, vk)?;
                 page.console.push(format!("[test] pressed {key} at {:.1} s", t0.elapsed().as_secs_f64()));
+            }
+            while clicks.last().is_some_and(|k| t0.elapsed().as_secs_f64() >= k.0) {
+                let (t, x, y) = clicks.pop().unwrap();
+                if let Some(rd) = report_dir {
+                    let _ = std::fs::create_dir_all(rd);
+                    if let Ok(s) = page.screenshot(&mut b) {
+                        let _ = std::fs::write(rd.join(format!("before-{t}s-click-{x:.0}x{y:.0}.png")), s);
+                    }
+                }
+                page.click(&mut b, x, y)?;
+                page.console.push(format!("[test] clicked at ({x:.0},{y:.0}) at {:.1} s", t0.elapsed().as_secs_f64()));
             }
             let ts = Instant::now();
             let Ok(frames) = page.eval_for(&mut b, "window.__uewasm ? window.__uewasm.frames : 0", Duration::from_secs(15)) else {
@@ -137,7 +158,10 @@ fn key_info(k: &str) -> Res<(&'static str, &'static str, u32)> {
         "left" => ("ArrowLeft", "ArrowLeft", 37),
         "right" => ("ArrowRight", "ArrowRight", 39),
         "tab" => ("Tab", "Tab", 9),
-        _ => return Err(format!("--press: unknown key {k} (enter, space, escape, tab, up, down, left, right)")),
+        "w" => ("w", "KeyW", 87), "a" => ("a", "KeyA", 65), "s" => ("s", "KeyS", 83), "d" => ("d", "KeyD", 68),
+        "e" => ("e", "KeyE", 69), "f" => ("f", "KeyF", 70), "q" => ("q", "KeyQ", 81), "r" => ("r", "KeyR", 82),
+        "m" => ("m", "KeyM", 77), "0" => ("0", "Digit0", 48), "1" => ("1", "Digit1", 49), "2" => ("2", "Digit2", 50),
+        _ => return Err(format!("--press: unknown key {k} (enter, space, escape, tab, up, down, left, right, letters)")),
     })
 }
 

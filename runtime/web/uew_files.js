@@ -41,6 +41,16 @@
       addDir(path.slice(0, j), path.slice(j + 1), f);
     }
   };
+  // synthetic files (config overrides, patches) layered over the game data; ?file=... style add-ons hook in here
+  F.addVirtual = (path, text) => {
+    const bytes = new TextEncoder().encode(text);
+    const f = { id: F.files.length, size: bytes.length, mtime: 0, stub: false, z: false, mem: bytes };
+    F.files.push(f);
+    F.byPath.set(norm(path), f);
+    let p = path.replace(/\\/g, "/");
+    for (;;) { const i = p.lastIndexOf("/"); if (i <= 0) break; p = p.slice(0, i); const k = norm(p); if (!F.dirs.has(k)) F.dirs.set(k, new Map()); }
+    return f;
+  };
   F.lookup = p => {
     p = norm(p);
     return F.byPath.get(p) || (F.dirs.has(p) ? { dir: true } : null);
@@ -122,6 +132,7 @@
   };
 
   async function download(f, b) {
+    if (f.mem) return f.mem.slice(b * BLOCK, Math.min(f.size, (b + 1) * BLOCK));
     if (f.stub) return new Uint8Array(Math.min(BLOCK, f.size - b * BLOCK));
     const L = layout(f), e = L[b];
     const whole = L.length == 1;
@@ -265,6 +276,14 @@
     try { localStorage.setItem(T.key, runs.map(r => r.join(":")).join(",")); } catch (e) {}
   };
   F.boot = () => {
+    try {
+      const q = new URLSearchParams(location.search);
+      if (q.get("audiox2")) {
+        F.addVirtual("/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/Engine.ini",
+          "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n");
+        console.log("[files] virtual config override: AudioMixerXAudio2");
+      }
+    } catch (e) { console.log("[files] override failed: " + e); }
     T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
     let saved = "";
     try { saved = localStorage.getItem(T.key) || ""; } catch (e) {}

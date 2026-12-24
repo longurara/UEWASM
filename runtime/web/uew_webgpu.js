@@ -609,6 +609,11 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_shader_create: function (srcPtr) {
     const g = Module.uewg;
     let code = UTF8ToString(srcPtr);
+    // Some UMG materials still hold a 2x2 placeholder texture while their real texture is unset; this keying/tonemap
+    // shader (the -45.3236 luminance curve) then turns the placeholder quad into an opaque black rectangle over the UI.
+    // Drop its fragments while the sampled texture is still 2x2, and draw normally once a real texture is bound.
+    if (code.includes("f32(-45.3236046)") && code.includes("var t0: texture_2d") && code.includes("fn uew_body() {"))
+        code = code.replace("fn uew_body() {", "fn uew_body() {\n    let uew_td = textureDimensions(t0); if (uew_td.x <= 2u && uew_td.y <= 2u) { discard; }");
     // debug: window.uewShaderPatch(code) may return a replacement source
     if (window.uewShaderPatch) code = window.uewShaderPatch(code) || code;
     g.hitch.sh++;

@@ -66,8 +66,9 @@ static void units_init(uint64_t lo)
     unit_dirty = calloc(words, 8);
     unit_run = calloc((size_t)unit_n, 4);
     for (uint64_t i = 0; i < unit_n; i++) SETB(unit_free, i);
-    /* fake module handles for HLE dlls sit here */
-    g_pages_at(0x7FF00000ull, 0x400000);
+    /* fake module handles for HLE dlls sit at the top of guest memory, so the space below stays one contiguous run
+       (Unreal Engine 5.8's allocator reserves its pools as one big block when it starts) */
+    g_pages_at((MEM_SIZE - 0x800000ull) & ~0xFFFFull, 0x800000);
 }
 
 static uint64_t units_scan(uint64_t from, uint64_t to, uint64_t n)
@@ -137,15 +138,9 @@ static uint64_t g_pages_nl(uint64_t size)
     uint64_t n = (size + UNIT - 1) / UNIT;
     if (!n) n = 1;
     uint64_t i;
-#ifdef UEW_MEM64
-    /* 64-bit memory: small blocks start above 4 GB as well (big ones come from the top already), so code that still
-       keeps a guest address in 32 bits breaks on the first allocation, not deep into a game */
-    uint64_t at4 = unit_lo < (4ull << 30) ? ((4ull << 30) - unit_lo) / UNIT : 0;
-    if (n < 64 && at4 < unit_n) {
-        i = units_scan(at4, unit_n, n);
-        if (i == ~0ull) i = units_scan(0, at4, n);
-    } else
-#endif
+    /* small blocks first-fit from the bottom, big ones (4 MB and up) from the top. (A 64-bit build used to put small
+       blocks above 4 GB first, but that fragments the top of the address space, where a game that reserves one huge
+       range up front, as Unreal Engine 5.8's allocator does, needs it contiguous.) */
     i = n >= 64 ? units_scan_down(n) : units_scan(0, unit_n, n);
     if (i == ~0ull) i = n >= 64 ? units_scan(0, unit_n, n) : units_scan_down(n);
     if (i == ~0ull) {
@@ -232,6 +227,9 @@ static int size_class(uint64_t n)
 static uint64_t heap_req, heap_held, heap_binned, heap_big;
 void g_heap_stats(uint64_t* req, uint64_t* held, uint64_t* binned, uint64_t* big) { mem_lock(); *req = heap_req; *held = heap_held; *binned = heap_binned; *big = heap_big; mem_unlock(); }
 
+static uint64_t recfree[1024];
+static unsigned recfree_i, recfree_n;
+static int dbgfree_flag(void) { static int v = -1; if (v < 0) v = host_query_flag("mfdebug"); return v; }
 static uint64_t g_alloc_nl(uint64_t n)
 {
     if (n == 0) n = 1;
@@ -262,6 +260,7 @@ static uint64_t g_alloc_nl(uint64_t n)
     }
     ST64(blk, n);
     ST64(blk + 8, (uint64_t)k);
+    if (dbgfree_flag() && n == 40) host_log("[galloc40] p=%llx thread=%u k=%d", (unsigned long long)(blk + 16), sched_current_id(), k);
     return blk + 16;
 }
 
@@ -294,6 +293,13 @@ static void bin_put(uint64_t blk)
 static void g_free_nl(uint64_t p)
 {
     if (!p) return;
+    if (dbgfree_flag()) {
+        uint64_t blk0 = p - 16, sz0 = LD64(blk0);
+        for (unsigned i = 0; i < recfree_n && i < 1024; i++)
+            if (recfree[(recfree_i + 1023 - i) & 1023] == blk0) { host_log("[gfree] DOUBLE FREE blk=%llx n=%llu thread=%u", (unsigned long long)blk0, (unsigned long long)sz0, sched_current_id()); break; }
+        if (sz0 == 40) host_log("[gfree40] blk=%llx thread=%u", (unsigned long long)blk0, sched_current_id());
+        recfree[recfree_i++ & 1023] = blk0; if (recfree_n < 1024) recfree_n++;
+    }
     int k = (int)LD64(p - 8);
     heap_req -= LD64(p - 16);
     if (k == BIG) { uint64_t len; if (g_pages_query(p - 16, &len)) { heap_held -= len; heap_big -= len; } g_pages_free(p - 16); return; }
@@ -335,6 +341,34 @@ uint64_t g_pages_at(uint64_t a, uint64_t size) { mem_lock(); uint64_t r = g_page
 uint64_t g_pages_query(uint64_t a, uint64_t* len) { mem_lock(); uint64_t r = g_pages_query_nl(a, len); mem_unlock(); return r; }
 void g_pages_free(uint64_t a) { mem_lock(); g_pages_free_nl(a); mem_unlock(); }
 uint64_t g_pages(uint64_t size) { mem_lock(); uint64_t r = g_pages_nl(size); mem_unlock(); return r; }
+
+/* a reservation bigger than the guest address space (Unreal Engine 5.8's allocator reserves 16 x 3 GB up front and
+   commits parts of it later): hand out the largest run that fits, keeping `keep` bytes free for other allocations */
+uint64_t g_pages_reserve(uint64_t size, uint64_t keep)
+{
+    mem_lock();
+    uint64_t n = (size + UNIT - 1) / UNIT;
+    uint64_t free_n = unit_n - units_used;
+    uint64_t keep_n = (keep + UNIT - 1) / UNIT;
+    uint64_t r = 0;
+    if (free_n > keep_n + 16) {
+        uint64_t maxn = free_n - keep_n;
+        if (n > maxn) n = maxn;
+        uint64_t i = ~0ull;
+        for (int tries = 0; tries < 48 && n >= 16; tries++, n -= n / 8) {
+            i = units_scan_down(n);
+            if (i == ~0ull) i = units_scan(0, unit_n, n);
+            if (i != ~0ull) break;
+        }
+        if (i != ~0ull) {
+            units_take(i, n);
+            unit_rover = i + n;
+            r = unit_lo + i * UNIT;
+        }
+    }
+    mem_unlock();
+    return r;
+}
 uint64_t g_alloc(uint64_t n) { mem_lock(); uint64_t r = g_alloc_nl(n); mem_unlock(); return r; }
 void g_free(uint64_t p) { mem_lock(); g_free_nl(p); mem_unlock(); }
 uint64_t g_realloc(uint64_t p, uint64_t n) { mem_lock(); uint64_t r = g_realloc_nl(p, n); mem_unlock(); return r; }
@@ -436,11 +470,11 @@ uint64_t rt_dyn_thunk(GuestFn fn, const char* name) { return rt_dyn_thunk_n(fn, 
 
 /* a 32-bit guest calling the runtime: the stack arguments are laid out as a Win64 frame (rcx, rdx, r8, r9, then the
    stack slots) so every HLE function serves both; small negative values (handles like -1) widen with their sign */
-/* ?watch=<hex address>: a guest dword checked after every system call of a 32-bit game; a change is logged with the
-   call that made it (or, for a change by the game's own code, the next call after it) */
+/* ?watch=<hex address>: a guest dword checked after every system call; a change is logged with the call that made it
+   (or, for a change by the game's own code, the next call after it). Works for 64-bit games with ?tracering=1 or ?trace=1 */
 static uint64_t watch_addr = ~0ull;
 static uint32_t watch_val;
-static void watch_check(const char* name)
+void rt_watch_check(const char* name)
 {
     if (watch_addr == ~0ull) {
         watch_addr = (uint64_t)host_query_hex("watch");
@@ -491,7 +525,7 @@ void rt_hle32(CPU* c, const Thunk* e, unsigned pops)
     R(4) = f;
     if (e->fn) e->fn(c);
     else hle_missing(c, e);
-    watch_check(e->name);
+    rt_watch_check(e->name);
     R(3) = keep[0]; R(5) = keep[1]; R(6) = keep[2]; R(7) = keep[3];
     R(2) = (uint32_t)(R(0) >> 32);
     R(0) = (uint32_t)R(0);
@@ -583,6 +617,7 @@ static void trace_call32(CPU* c, const char* name)
 
 void rt_trace_call(CPU* c, const char* name)
 {
+    rt_watch_check(name);
     if (ring_on < 0) ring_on = host_query_flag("tracering");
     if (ring_on) {
         unsigned k = ring_n++ & 63;
@@ -733,6 +768,9 @@ void rt_call(CPU* c, uint64_t t)
     if (!f) {
         host_log("[trap] call to %llx from %llx (thread %u)", (unsigned long long)t, (unsigned long long)LDP(R(4)), sched_current_id());
         trap_classify(t);
+        host_log("[trapdump] r0=%llx r1=%llx r2=%llx r3=%llx r8=%llx | [r1]=%llx [r1+8]=%llx [t]=%llx [t+8]=%llx", (unsigned long long)R(0), (unsigned long long)R(1), (unsigned long long)R(2), (unsigned long long)R(3), (unsigned long long)R(8),
+                 (unsigned long long)(R(1) >= 0x10000 ? LD64(R(1)) : 0), (unsigned long long)(R(1) >= 0x10000 ? LD64(R(1) + 8) : 0),
+                 (unsigned long long)(t >= 0x10000 ? LD64(t) : 0), (unsigned long long)(t >= 0x10000 ? LD64(t + 8) : 0));
         /* a background thread that jumps into the void (a corrupt callback in telemetry, say) ends alone, as an
            unhandled fault there would, instead of taking the game down */
         if (!sched_is_main()) { host_log("[trap] thread %u ended", sched_current_id()); sched_exit_current(c, 0xC0000005); return; }
@@ -1008,6 +1046,9 @@ void rt_trap(CPU* c, uint64_t pc, const char* what)
              (unsigned long long)R(4), (unsigned long long)R(0), (unsigned long long)R(1));
     host_log("[trap] rdx=%llx rbx=%llx rbp=%llx rsi=%llx rdi=%llx", (unsigned long long)R(2), (unsigned long long)R(3),
              (unsigned long long)R(5), (unsigned long long)R(6), (unsigned long long)R(7));
+    host_log("[trap] r8=%llx r9=%llx r10=%llx r11=%llx r12=%llx r13=%llx r14=%llx r15=%llx", (unsigned long long)R(8),
+             (unsigned long long)R(9), (unsigned long long)R(10), (unsigned long long)R(11), (unsigned long long)R(12),
+             (unsigned long long)R(13), (unsigned long long)R(14), (unsigned long long)R(15));
     {
         char buf[1600];
         int n = 0;

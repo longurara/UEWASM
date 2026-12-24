@@ -210,7 +210,21 @@ HLE(TryAcquireSRWLockShared) { RET(srw_try(A1, 1)); }
 HLE(VirtualAlloc)
 {
     uint64_t addr = A1, size = A2, r;
-    if (!addr) r = g_pages(size);
+    if (!addr) {
+        r = g_pages(size);
+        /* Unreal Engine 5.8's allocator reserves a huge address range (16 x 3 GB) with MEM_RESERVE only and commits
+           pieces of it later; the guest address space is far smaller, so reserve the largest block that fits and
+           leave room for thread stacks and the rest */
+        if (!r && (A3 & 0x2000) && !(A3 & 0x1000) && size >= (512ull << 20)) {
+            uint64_t keep = 768ull << 20;
+            r = g_pages_reserve(size, keep);
+            uint64_t got = 0;
+            if (r) g_pages_query(r, &got);
+            host_log("[mem] %llu MB reservation doesn't fit guest memory: reserved %llu MB at %llx (%llu MB left)",
+                     (unsigned long long)(size >> 20), (unsigned long long)(got >> 20), (unsigned long long)r,
+                     (unsigned long long)((MEM_SIZE - g_mem_used()) >> 20));
+        }
+    }
     else if (g_pages_query(addr, NULL)) r = addr & ~0xFFFull;
     else r = g_pages_at(addr & ~0xFFFFull, size + (addr & 0xFFFF));
     /* ?memdebug=1: big reservations and failures */
@@ -227,6 +241,15 @@ HLE(VirtualAlloc)
         /* the allocator's own frames come first; a deep scan reaches whoever asked for the block */
         void rt_backtrace_n(CPU* c, const char* tag, int max);
         if (r && !RT_G32) rt_backtrace_n(c, "mem", 48);
+    }
+    /* ?valloclog=1: address commits (pool pages) and big reservations, to see the game's own allocator layout */
+    static int vlog = -1;
+    if (vlog < 0) vlog = host_query_flag("valloclog");
+    if (vlog && (addr || size >= (1ull << 20))) {
+        static int vn;
+        if (vn++ < 5000)
+            host_log("[va] addr=%llx size=%llx type=%llx -> %llx from %llx t=%u", (unsigned long long)addr, (unsigned long long)size,
+                     (unsigned long long)A3, (unsigned long long)r, (unsigned long long)LDP(R(4)), sched_current_id());
     }
     RET(r);
 }
@@ -245,6 +268,13 @@ HLE(VirtualFree)
         host_log("[memwatch] VirtualFree(%llx, %llx, %llx) in %llx+%llx from %llx thread %u", (unsigned long long)A1, (unsigned long long)A2,
                  (unsigned long long)A3, (unsigned long long)base, (unsigned long long)len, (unsigned long long)LDP(R(4)), sched_current_id());
     if (!base) { RET(0); return; }
+    static int vlog = -1;
+    if (vlog < 0) vlog = host_query_flag("valloclog");
+    if (vlog && (A3 & 0x4000)) {
+        static int vf;
+        if (vf++ < 300)
+            host_log("[vf] addr=%llx size=%llx from %llx t=%u", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)LDP(R(4)), sched_current_id());
+    }
     if (A3 & 0x8000) g_pages_free(base);
     else if (A3 & 0x4000) {
         uint64_t a = A1 & ~0xFFFull, n = A2 ? ((A1 + A2 + 0xFFF) & ~0xFFFull) - a : base + len - a;
@@ -307,12 +337,16 @@ size_t utf8_to_wstr(const char* s, uint64_t out, size_t cap)
 
 static const char* hle_modules[] = { "kernel32.dll", "kernelbase.dll", "ntdll.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
     "ole32.dll", "oleaut32.dll", "shell32.dll", "shfolder.dll", "shlwapi.dll", "ws2_32.dll", "winmm.dll", "xinput1_3.dll", "xinput1_4.dll",
-    "xinput9_1_0.dll", "d3d11.dll", "dxgi.dll", "d3d9.dll", "d3d8.dll", "dsound.dll", "xaudio2_7.dll", "xaudio2_9.dll", "dbghelp.dll",
+    "xinput9_1_0.dll", "d3d11.dll", "d3d12.dll", "dxgi.dll", "d3d9.dll", "d3d8.dll", "dsound.dll", "xaudio2_7.dll", "xaudio2_9.dll", "dbghelp.dll",
+    "mfplat.dll",
     "version.dll", "imm32.dll", "dwmapi.dll", "setupapi.dll", "iphlpapi.dll", "winhttp.dll", "wininet.dll", "crypt32.dll",
     "bcrypt.dll", "d3dcompiler_47.dll", "dinput8.dll", "hid.dll", "psapi.dll", "powrprof.dll", "secur32.dll", "normaliz.dll",
-    "steam_api64.dll", "xaudio2_9redist.dll", "x3daudio1_7.dll", "eossdk-win64-shipping.dll", "eossdk-win32-shipping.dll", NULL };
-#define HLE_MOD_BASE 0x7FF00000ull
-#define SKIP_MOD_BASE 0x7FE00000ull
+    "steam_api64.dll", "xaudio2_9redist.dll", "x3daudio1_7.dll", "eossdk-win64-shipping.dll", "eossdk-win32-shipping.dll",
+    "mf.dll", "msmpeg2vdec.dll", "msauddecmft.dll", "mfplay.dll", "mfreadwrite.dll", "mfuuid.dll", NULL };
+/* fake module handles live in the 8 MB block at the top of guest memory (see units_init) */
+#define HLE_MOD_TOP ((MEM_SIZE - 0x800000ull) & ~0xFFFFull)
+#define SKIP_MOD_BASE (HLE_MOD_TOP)
+#define HLE_MOD_BASE (HLE_MOD_TOP + 0x200000ull)
 void hle_set_error(uint32_t e);
 static char skipped[32][64];
 static int nskipped;
@@ -375,7 +409,7 @@ HLE(GetModuleHandleW) { char n[520]; if (A1) wstr_to_utf8(A1, n, sizeof n); RET(
 HLE(GetModuleHandleExW) { char n[520]; uint64_t h; if (A1 & 4) { const ModuleInfo* m = rt_module_at(A2); h = m ? m->base : 0; } else { if (A2) wstr_to_utf8(A2, n, sizeof n); h = module_handle(A2 ? n : NULL); } if (A3) STP(A3, h); RET(h != 0); }
 HLE(GetModuleHandleExA) { uint64_t h; if (A1 & 4) { const ModuleInfo* m = rt_module_at(A2); h = m ? m->base : 0; } else h = module_handle(A2 ? GSTR(A2) : NULL); if (A3) STP(A3, h); RET(h != 0); }
 /* every module asked for, once: what a game tries to load says which features it turns on */
-static void note_load(const char* n, uint64_t h)
+static void note_load(CPU* c, const char* n, uint64_t h, uint64_t from)
 {
     static uint32_t seen[256];
     static int nseen;
@@ -383,11 +417,12 @@ static void note_load(const char* n, uint64_t h)
     for (const char* p = n; *p; p++) k = (k ^ (uint8_t)(*p | 0x20)) * 16777619u;
     for (int i = 0; i < nseen; i++) if (seen[i] == k) return;
     if (nseen < 256) seen[nseen++] = k;
-    host_log(h ? "[load] LoadLibrary(%s)" : "[load] LoadLibrary(%s) failed", n);
+    host_log(h ? "[load] LoadLibrary(%s) from %llx" : "[load] LoadLibrary(%s) failed from %llx", n, (unsigned long long)from);
+    if (!h && host_query_flag("btlog")) { void rt_backtrace_n(CPU* c, const char* tag, int max); rt_backtrace_n(c, "loadbt", 80); }
 }
 /* a recompiled module loaded on demand starts (TLS callbacks, DllMain) at its first LoadLibrary, as on Windows */
-HLE(LoadLibraryA) { uint64_t h = module_handle(GSTR(A1)); if (!h) h = load_skipped(GSTR(A1)); else rt_module_start(c, h); note_load(GSTR(A1), h); RET(h); }
-HLE(LoadLibraryW) { char n[520]; wstr_to_utf8(A1, n, sizeof n); uint64_t h = module_handle(n); if (!h) h = load_skipped(n); else rt_module_start(c, h); note_load(n, h); RET(h); }
+HLE(LoadLibraryA) { uint64_t h = module_handle(GSTR(A1)); if (!h) h = load_skipped(GSTR(A1)); else rt_module_start(c, h); note_load(c, GSTR(A1), h, LDP(R(4))); RET(h); }
+HLE(LoadLibraryW) { char n[520]; wstr_to_utf8(A1, n, sizeof n); uint64_t h = module_handle(n); if (!h) h = load_skipped(n); else rt_module_start(c, h); note_load(c, n, h, LDP(R(4))); RET(h); }
 HLE(LoadLibraryExA) { hle_LoadLibraryA(c); }
 HLE(LoadLibraryExW) { hle_LoadLibraryW(c); }
 HLE(FreeLibrary) { RET(1); }

@@ -1067,6 +1067,8 @@ HLE(DirectSoundEnumerateA) { ds_enumerate(c, 0); }
 
 /* ---- other graphics APIs games probe for ---- */
 HLE(DXVA2CreateDirect3DDeviceManager9) { if (A1) ST32(A1, 0); if (A2) ST64(A2, 0); RET(0x80004001); }
+HLE(D3D12CreateDevice) { if (ARG(4)) ST64(ARG(4), 0); if (host_query_flag("d3dlog")) host_log("[d3dlog] D3D12CreateDevice(adapter=%llx level=%llx riid=%llx)", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3); RET(0x887A0004); }
+HLE(D3D12GetDebugInterface) { if (ARG(2)) ST64(ARG(2), 0); RET(0x80004002); }
 HLE(D3D12SerializeRootSignature) { if (A3) ST64(A3, 0); if (A4) ST64(A4, 0); RET(0x80004001); }
 HLE(D3D12SerializeVersionedRootSignature) { if (A2) ST64(A2, 0); if (A3) ST64(A3, 0); RET(0x80004001); }
 HLE(D3DDisassemble) { if (ARG(5)) ST64(ARG(5), 0); RET(0x80004001); }

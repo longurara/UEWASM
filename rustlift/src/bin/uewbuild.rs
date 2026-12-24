@@ -217,6 +217,34 @@ fn run_jobs(mut jobs: Vec<Job>, what: &str, env: &HashMap<String, String>, worke
     }
 }
 
+/// the largest single lifted function in a generated C file, in MB (definitions look like "void F_<hex>(CPU* __restrict c) {")
+fn largest_fn_mb(src: &Path) -> f64 {
+    let Ok(d) = fs::read(src) else { return 0.0 };
+    let sig = b"(CPU* __restrict c) {";
+    let mut starts = Vec::new();
+    let mut i = 0;
+    while i + sig.len() <= d.len() {
+        if &d[i..i + sig.len()] == sig {
+            let mut s = i;
+            while s > 0 && d[s - 1] != b'\n' {
+                s -= 1;
+            }
+            if d[s..].starts_with(b"void F_") {
+                starts.push(s);
+            }
+            i += sig.len();
+        } else {
+            i += 1;
+        }
+    }
+    let mut best = 0usize;
+    for k in 0..starts.len() {
+        let end = starts.get(k + 1).copied().unwrap_or(d.len());
+        best = best.max(end - starts[k]);
+    }
+    best as f64 / 1048576.0
+}
+
 fn compile(j: &Value) {
     let out = PathBuf::from(st(j, "out"));
     let runtime = PathBuf::from(st(j, "runtime"));
@@ -318,10 +346,13 @@ fn compile(j: &Value) {
         let name = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let srcs = src.to_string_lossy().into_owned();
         // one lifted function can be tens of megabytes of C on its own (a UE2 Engine.dll has one at ~20 MB), and
-        // clang's optimizer crashes on such a function at -O1 and up, so that whole file is compiled unoptimized
-        let slow = generated && src_mb >= 16.0;
+        // clang's optimizer crashes on such a function at -O1 and up, so that file is compiled unoptimized. That only
+        // applies when the file really holds such a function: a big file of many ordinary functions optimizes fine,
+        // while at -O0 each function becomes a wasm function with hundreds of thousands of locals (browsers reject
+        // functions over 50,000: "local count too large")
+        let slow = generated && src_mb >= 16.0 && largest_fn_mb(src) >= 12.0;
         if slow {
-            println!("  {name}: {src_mb:.0} MB of generated C, compiling unoptimized");
+            println!("  {name}: {src_mb:.0} MB of generated C (largest function {:.0} MB), compiling unoptimized", largest_fn_mb(src));
         }
         let cmd: Vec<String> = match (&clang, generated) {
             (Some(c), true) => std::iter::once(c.to_string_lossy().into_owned())

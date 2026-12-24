@@ -233,6 +233,27 @@ static void sched_idle(uint64_t deadline)
     }
     /* objects can also be signalled from outside the threads (audio, input), so look again within 4 ms */
     if (until > now + 4000000ull) until = now + 4000000ull;
+    /* ?spinlog=1: what every green thread is doing while nothing can run */
+    static int spinlog = -1;
+    if (spinlog < 0) spinlog = host_query_flag("spinlog");
+    if (spinlog) {
+        static uint64_t lastd;
+        if (now - lastd > 1500000000ull) {
+            lastd = now;
+            host_log("[idle] %.1f s: no thread runnable", (now - report_last) / 1e9);
+            uew_threads();
+            /* ?dump=<hex>&dumpn=<bytes>&dump2=<hex>&dumpn2=<bytes>: guest memory, 16 bytes a line (debugging) */
+            static const char* dk[3] = {"dump", "dump2", "dump3"}, *dnk[3] = {"dumpn", "dumpn2", "dumpn3"};
+            for (int r = 0; r < 3; r++) {
+                uint64_t da = (uint64_t)host_query_hex(dk[r]);
+                int dn = host_query_int(dnk[r]);
+                if (da && dn > 0 && dn <= 4096)
+                    for (int i = 0; i < dn; i += 16)
+                        host_log("[dump] %llx: %016llx %016llx", (unsigned long long)(da + (uint64_t)i),
+                                 (unsigned long long)LD64(da + (uint64_t)i), (unsigned long long)LD64(da + (uint64_t)i + 8));
+            }
+        }
+    }
     current->cpu_ns += now - run_since;
     host_idle(until > now ? until - now : 0);
     run_since = host_ticks_ns();
@@ -451,6 +472,17 @@ void rt_backedge(CPU* c, const char* fn)
         return;
     }
     rt_loop_budget = 1 << 16;
+    /* ?spinlog=1: which lifted function a busy loop is in */
+    static int spinlog = -1;
+    if (spinlog < 0) spinlog = host_query_flag("spinlog");
+    if (spinlog) {
+        static uint64_t lastl;
+        uint64_t now = host_ticks_ns();
+        if (now - lastl > 1000000000ull) {
+            lastl = now;
+            host_log("[loop] %s tid=%u", fn, sched_current_id());
+        }
+    }
     /* TEMP: where is a busy thread looping */
     static uint64_t last;
     uint64_t now = host_ticks_ns();

@@ -100,7 +100,11 @@ void epic_signin(CPU* c);
 static void cmdline_ready(CPU* c)
 {
     static int done;
-    if (!done) { done = 1; epic_signin(c); }
+    if (!done) {
+        done = 1;
+        if (host_query_flag("cmdlog")) host_log("[cmd] %s", g_cmdline);
+        epic_signin(c);
+    }
 }
 HLE(GetCommandLineW) { cmdline_ready(c); RET(cmd_w); }
 HLE(GetCommandLineA) { cmdline_ready(c); RET(cmd_a); }
@@ -319,7 +323,20 @@ HLE(GetComputerNameW) { utf8_to_wstr("WEB", A1, 16); ST32(A2, 3); RET(1); }
 HLE(GetComputerNameA) { snprintf((char*)G2H(A1), 16, "WEB"); ST32(A2, 3); RET(1); }
 HLE(GetUserNameW) { utf8_to_wstr("Player", A1, 32); ST32(A2, 7); RET(1); }
 HLE(GetUserNameA) { snprintf((char*)G2H(A1), 32, "Player"); ST32(A2, 7); RET(1); }
-HLE(OutputDebugStringW) { char s[2048]; wstr_to_utf8(A1, s, sizeof s); host_log("[debug] %s", s); RET(0); }
+static int btlog_on = -1;
+HLE(OutputDebugStringW)
+{
+    char s[2048]; wstr_to_utf8(A1, s, sizeof s); host_log("[debug] %s", s);
+    /* ?btlog=1: guest stack scan on every debug string (whose message triggered) */
+    if (btlog_on < 0) btlog_on = host_query_flag("btlog");
+    if (btlog_on && strstr(s, "Attempt")) {
+        void rt_ring_dump(void);
+        rt_ring_dump();
+        void rt_backtrace_n(CPU* c, const char* tag, int max);
+        rt_backtrace_n(c, "bt", 160);
+    }
+    RET(0);
+}
 HLE(Beep) { RET(1); }
 HLE(GetExitCodeProcess) { ST32(A2, 259); RET(1); }
 HLE(CreateProcessW) { ST32(g_teb + TEB_ERR, 2); RET(0); }

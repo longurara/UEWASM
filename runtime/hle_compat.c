@@ -988,16 +988,9 @@ HLE(HidP_GetUsages) { RET(0xC0110001); }
 HLE(HidP_MaxDataListLength) { RET(0); }
 HLE(HidP_MaxUsageListLength) { RET(0); }
 
-/* ---- Media Foundation: starts, but cannot build pipelines (games fall back to their own decoders) ---- */
+/* ---- Media Foundation: the decoder MFT side lives in hle_mf.c ---- */
 
-HLE(MFStartup) { RET(0); }
-HLE(MFShutdown) { RET(0); }
-HLE(MFCreateMediaType) { if (A1) ST64(A1, 0); RET(0x80004001); }
-HLE(MFCreateSourceResolver) { if (A1) ST64(A1, 0); RET(0x80004001); }
-HLE(MFCreateAttributes) { if (A1) ST64(A1, 0); RET(0x80004001); }
-HLE(MFCreateSample) { if (A1) ST64(A1, 0); RET(0x80004001); }
 HLE(MFCreateTopology) { if (A1) ST64(A1, 0); RET(0x80004001); }
-HLE(MFCreateMemoryBuffer) { if (A2) ST64(A2, 0); RET(0x80004001); }
 HLE(MFCreateMediaSession) { if (A2) ST64(A2, 0); RET(0x80004001); }
 HLE(MFCreateTopologyNode) { if (A2) ST64(A2, 0); RET(0x80004001); }
 HLE(MFCreateSampleGrabberSinkActivate) { if (A3) ST64(A3, 0); RET(0x80004001); }

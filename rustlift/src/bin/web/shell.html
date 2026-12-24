@@ -12,12 +12,15 @@
            width: 100%; height: auto; outline: none; }
   @media (min-aspect-ratio: __W__ / __H__) { canvas { width: auto; height: 100%; } }
   #status { position: fixed; left: 16px; bottom: 12px; font: 13px system-ui, sans-serif; color: #9a9a9a; pointer-events: none; }
+  #credit { position: fixed; left: 10px; bottom: 7px; font: 12px/1.2 system-ui, sans-serif; color: rgba(255,255,255,.62);
+            text-shadow: 0 1px 2px #000, 0 0 6px #000; pointer-events: none; z-index: 5; letter-spacing: .2px; }
   #fps { position: fixed; left: 8px; top: 6px; font: 600 13px ui-monospace, Consolas, monospace; color: #e8e8e8; background: #000a;
          padding: 2px 6px; border-radius: 4px; pointer-events: none; display: none; }
 </style>
 </head>
 <body>
 <canvas id="canvas" width="__W__" height="__H__" tabindex="0"></canvas>
+<div id="credit">Ported by Hikari (@longurara)</div>
 <script>
   // render size, read once by the game at start: "native" (--resolution native, or ?res=native) draws at the window's own
   // pixel count instead of a fixed size the page scales up, so text and UI stay sharp; ?res=WxH picks a size

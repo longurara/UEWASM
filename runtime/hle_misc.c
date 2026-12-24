@@ -127,6 +127,7 @@ static const struct { const char* name; GuestFn fn; } late[] = {
 /* oleaut32 and xinput are commonly imported by ordinal */
 void hle_XAudio2Create(CPU*); void hle_CreateAudioReverb(CPU*); void hle_CreateAudioVolumeMeter(CPU*); void hle_CreateFX(CPU*);
 void hle_X3DAudioCalculate(CPU*); void hle_X3DAudioInitialize(CPU*);
+void hle_D3D12CreateDevice(CPU*); void hle_D3D12GetDebugInterface(CPU*);
 GuestFn hle_by_ordinal(const char* dll, const char* name)
 {
     if (!dll || !name) return NULL;
@@ -141,6 +142,7 @@ GuestFn hle_by_ordinal(const char* dll, const char* name)
         case 149: return hle_SysStringByteLen; case 150: return hle_SysAllocStringByteLen;
         }
     if (!strcmp(d, "dsound.dll") && (n == 7 || n == 8)) return late_zero;
+    if (!strcmp(d, "d3d12.dll")) switch (n) { case 101: return hle_D3D12CreateDevice; case 102: return hle_D3D12GetDebugInterface; }
     /* xaudio2_9redist.dll's export ordinals */
     if (!strncmp(d, "xaudio2_9", 9)) switch (n) {
         case 1: return hle_XAudio2Create; case 2: return hle_CreateAudioReverb; case 3: return hle_CreateAudioVolumeMeter;

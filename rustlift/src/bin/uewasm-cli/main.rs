@@ -85,6 +85,9 @@ enum Cmd {
         /// keys to press, as seconds:key pairs, e.g. "190:Enter,200:Space"; a screenshot is saved just before each
         #[arg(long, default_value = "")]
         press: String,
+        /// mouse clicks, as seconds:x:y triples in page pixels, e.g. "30:640:492,45:100:200"; a screenshot is saved just before each
+        #[arg(long, default_value = "")]
+        click: String,
         /// JavaScript run in the page before it loads (seed storage, stub an API)
         #[arg(long, default_value = "")]
         init: String,
@@ -581,8 +584,8 @@ fn main() {
             }
             run_child(c)
         }
-        Cmd::Test { build, seconds, report, query, press, init, baseline } => {
-            let r = webtest::run(&build, seconds, report.as_deref(), &query, &press, &init).unwrap_or_else(|e| die(e));
+        Cmd::Test { build, seconds, report, query, press, click, init, baseline } => {
+            let r = webtest::run(&build, seconds, report.as_deref(), &query, &press, &click, &init).unwrap_or_else(|e| die(e));
             println!("{}", webtest::summary(&r));
             if let Some(b) = baseline {
                 match std::fs::read_to_string(&b).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {

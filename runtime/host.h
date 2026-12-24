@@ -146,6 +146,7 @@ double host_query_hex(const char* name);
 int host_query_int(const char* name);
 uint64_t g_alloc_zero_aligned(uint64_t n, uint64_t align);
 uint64_t g_pages(uint64_t size);
+uint64_t g_pages_reserve(uint64_t size, uint64_t keep);
 uint64_t g_pages_at(uint64_t a, uint64_t size);
 uint64_t g_pages_query(uint64_t a, uint64_t* len);
 void g_pages_free(uint64_t a);

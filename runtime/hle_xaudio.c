@@ -494,9 +494,11 @@ static void x_device_details(CPU* c)
     RET(0);
 }
 static void x_ok(CPU* c) { RET(0); }
-static void x_register(CPU* c) { if (A2 && nengine_cb < 8) engine_cb[nengine_cb++] = A2; RET(0); }
+static void x_register(CPU* c) {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine RegisterForCallbacks this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4); if (A2 && nengine_cb < 8) engine_cb[nengine_cb++] = A2; RET(0); }
 static void x_unregister(CPU* c)
 {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine UnregisterForCallbacks this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4);
     for (int i = 0; i < nengine_cb; i++) if (engine_cb[i] == A2) { engine_cb[i] = engine_cb[--nengine_cb]; break; }
     RET(0);
 }
@@ -528,6 +530,7 @@ static void read_format(Voice* v, uint64_t fmt)
 static int is29(CPU* c) { return com_kind(THIS) == &K_Engine29; }
 static void x_create_source(CPU* c)
 {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine CreateSourceVoice this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4);
     Voice* v = new_voice(V_SOURCE, is29(c) ? &K_Source29 : &K_Source, 1, 0);
     if (!v) { RET(0x8007000E); return; }
     read_format(v, A3);
@@ -540,6 +543,7 @@ static void x_create_source(CPU* c)
 }
 static void x_create_submix(CPU* c)
 {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine CreateSubmixVoice this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4);
     Voice* v = new_voice(V_SUBMIX, is29(c) ? &K_Submix29 : &K_Submix, (uint32_t)A3, (uint32_t)A4);
     if (!v) { RET(0x8007000E); return; }
     v->stage = (int)(ARG(6) & 63);
@@ -558,8 +562,10 @@ static void create_master(CPU* c, ComKind* k)
     STP(A2, v->obj);
     RET(0);
 }
-static void x_create_master(CPU* c) { create_master(c, &K_Master); }
-static void x_create_master29(CPU* c) { create_master(c, &K_Master29); }
+static void x_create_master(CPU* c) {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine CreateMasteringVoice(27) this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4); create_master(c, &K_Master); }
+static void x_create_master29(CPU* c) {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine CreateMasteringVoice(29) this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4); create_master(c, &K_Master29); }
 /* IXAudio2MasteringVoice::GetChannelMask (2.8+) */
 static void m_channel_mask(CPU* c)
 {
@@ -579,10 +585,13 @@ static void start_engine(void)
         sched_create(rt_dyn_thunk(audio_thread, "xaudio_thread"), 0, 0);
     }
 }
-static void x_start(CPU* c) { start_engine(); RET(0); }
-static void x_stop(CPU* c) { engine_running = 0; RET(0); }
+static void x_start(CPU* c) {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine StartEngine this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4); start_engine(); RET(0); }
+static void x_stop(CPU* c) {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine StopEngine this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4); engine_running = 0; RET(0); }
 static void x_perf(CPU* c)
 {
+    if (host_query_flag("audiodebug")) host_log("[xcall] engine GetPerformanceData this=%llx r2=%llx r8=%llx r9=%llx", (unsigned long long)A1, (unsigned long long)A2, (unsigned long long)A3, (unsigned long long)A4);
     memset(G2H(A2), 0, 64);
     int src = 0, sub = 0;
     for (int i = 0; i < nvoices; i++) { if (voices[i]->kind == V_SOURCE) src++; else if (voices[i]->kind == V_SUBMIX) sub++; }
@@ -817,11 +826,11 @@ static uint64_t task_wstr(const char* s)
     return p;
 }
 static uint64_t device(void) { if (!mm_device) mm_device = com_new(&K_MMDevice, NULL, 0); return mm_device; }
-static void mm_enum(CPU* c) { if (A4) STP(A4, com_new(&K_MMCollection, NULL, 0)); RET(0); }
-static void mm_default(CPU* c) { if (A4) STP(A4, device()); RET(0); }
-static void mm_get(CPU* c) { if (A3) STP(A3, device()); RET(0); }
-static void mm_count(CPU* c) { if (A2) ST32(A2, 1); RET(0); }
-static void mm_item(CPU* c) { if (A3) STP(A3, A2 == 0 ? device() : 0); RET(A2 == 0 ? 0 : 0x80070490); }
+static void mm_enum(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg] IMMDeviceEnumerator::EnumAudioEndpoints flow=%u state=%u", (unsigned)A2, (unsigned)A3); if (A4) STP(A4, com_new(&K_MMCollection, NULL, 0)); RET(0); }
+static void mm_default(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg] IMMDeviceEnumerator::GetDefaultAudioEndpoint flow=%u role=%u", (unsigned)A2, (unsigned)A3); if (A4) STP(A4, device()); RET(0); }
+static void mm_get(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg] IMMDeviceEnumerator::GetDevice"); if (A3) STP(A3, device()); RET(0); }
+static void mm_count(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IMMDeviceCollection::GetCount"); if (A2) ST32(A2, 1); RET(0); }
+static void mm_item(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IMMDeviceCollection::Item idx=%u", (unsigned)A2); if (A3) STP(A3, A2 == 0 ? device() : 0); RET(A2 == 0 ? 0 : 0x80070490); }
 /* ---- WASAPI shared mode (FMOD, Wwise and others): float stereo at RATE straight to the host output; the period
    event is signalled by a green thread every 10 ms ---- */
 static const uint8_t IID_AudioClient[][16] = { I(0x1CB9AD4C, 0xDBFA, 0x4c32, 0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2),
@@ -956,10 +965,10 @@ static void mm_activate(CPU* c)
     if (ARG(5)) STP(ARG(5), 0);
     RET(0x80004002);
 }
-static void mm_props(CPU* c) { if (A3) STP(A3, com_new(&K_PropStore, NULL, 0)); RET(0); }
-static void mm_id(CPU* c) { if (A2) STP(A2, task_wstr("{0.0.0.00000000}.{uew-audio-out}")); RET(0); }
-static void mm_state(CPU* c) { if (A2) ST32(A2, 1); RET(0); }
-static void ps_count(CPU* c) { if (A2) ST32(A2, 0); RET(0); }
+static void mm_props(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IMMDevice::OpenPropertyStore acc=%x", (unsigned)A2); if (A3) STP(A3, com_new(&K_PropStore, NULL, 0)); RET(0); }
+static void mm_id(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IMMDevice::GetId"); if (A2) STP(A2, task_wstr("{0.0.0.00000000}.{uew-audio-out}")); RET(0); }
+static void mm_state(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IMMDevice::GetState"); if (A2) ST32(A2, 1); RET(0); }
+static void ps_count(CPU* c) { if (host_query_flag("audiodebug")) host_log("[xdbg2] IPropertyStore::GetCount"); if (A2) ST32(A2, 0); RET(0); }
 static void ps_value(CPU* c)
 {
     /* PROPVARIANT: type, then the value at 8 (a VT_BLOB's size there and its pointer after it) */

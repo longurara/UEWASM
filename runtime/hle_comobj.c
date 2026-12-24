@@ -44,12 +44,14 @@ static void setup(void)
 
 /* returns 1 if handled */
 int xaudio_create(CPU* c, uint64_t clsid, uint64_t out);
+int mf_create_known(CPU* c, uint64_t clsid, uint64_t out);
 
 int dsound_create(CPU* c, uint64_t clsid, uint64_t out);
 int com_create_known(CPU* c, uint64_t clsid, uint64_t out)
 {
     if (xaudio_create(c, clsid, out)) return 1;
     if (dsound_create(c, clsid, out)) return 1;
+    if (mf_create_known(c, clsid, out)) return 1;
     ComKind* k = iid_eq(clsid, CLSID_WbemLocator) ? &K_Locator : iid_eq(clsid, CLSID_WICImagingFactory) ? &K_WIC : NULL;
     if (!k) return 0;
     setup();

@@ -138,7 +138,10 @@ impl Browser {
         let dir = std::env::temp_dir().join(format!("uewasm-browser-{}-{}", std::process::id(), Instant::now().elapsed().as_nanos() ^ rand_seed()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let mut c = Command::new(&exe);
-        c.args(["--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--hide-scrollbars"])
+        if std::env::var("UEWASM_HEADED").map_or(true, |v| v != "1") {
+            c.arg("--headless=new");
+        }
+        c.args(["--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-sync", "--hide-scrollbars"])
             .arg(format!("--user-data-dir={}", dir.display())).args(args)
             // UEWASM_BROWSER_FLAGS: extra flags for the test browser, space-separated (e.g. V8 stack sizes while debugging)
             .args(std::env::var("UEWASM_BROWSER_FLAGS").unwrap_or_default().split_whitespace())
@@ -399,10 +402,13 @@ impl Page {
         base64::engine::general_purpose::STANDARD.decode(r["data"].as_str().unwrap_or("")).map_err(|e| e.to_string())
     }
 
-    /// clicks at a point of the page (mouse down and up)
+    /// clicks at a point of the page (mouse move, down and up) so the game sees the cursor position before the button
     pub fn click(&mut self, b: &mut Browser, x: f64, y: f64) -> Res<()> {
+        b.call(Some(&self.sid), "Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": 0}))?;
+        b.pump(Duration::from_millis(50))?;
         for t in ["mousePressed", "mouseReleased"] {
-            b.call(Some(&self.sid), "Input.dispatchMouseEvent", json!({"type": t, "x": x, "y": y, "button": "left", "clickCount": 1}))?;
+            let buttons = if t == "mousePressed" { 1 } else { 0 };
+            b.call(Some(&self.sid), "Input.dispatchMouseEvent", json!({"type": t, "x": x, "y": y, "button": "left", "buttons": buttons, "clickCount": 1}))?;
         }
         Ok(())
     }
