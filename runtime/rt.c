@@ -150,6 +150,7 @@ static uint64_t g_pages_nl(uint64_t size)
         static int said;
         if (!said++) {
             void rt_backtrace(CPU* c, const char* tag);
+void rt_backtrace_n(CPU* c, const char* tag, int max);
             void rt_ring_dump(void);
             CPU* cur = sched_current_cpu();
             void rt_host_chain(const char* tag);
@@ -543,6 +544,7 @@ uint64_t g_alloc_zero_aligned(uint64_t n, uint64_t align)
 }
 
 void rt_backtrace(CPU* c, const char* tag);
+void rt_backtrace_n(CPU* c, const char* tag, int max);
 #if defined(_WIN32) && defined(UEW_STACKCHECK)
 static void stack_check(CPU* c, uint64_t t)
 {
@@ -771,6 +773,9 @@ void rt_call(CPU* c, uint64_t t)
     if (!f) f = movs_tail(c, t);
     if (!f) {
         host_log("[trap] call to %llx from %llx (thread %u)", (unsigned long long)t, (unsigned long long)LDP(R(4)), sched_current_id());
+        host_log("[trap] r1=%llx r2=%llx r3=%llx r8=%llx vptr1=%llx", (unsigned long long)R(1), (unsigned long long)R(2), (unsigned long long)R(3), (unsigned long long)R(8),
+                 (unsigned long long)(R(1) >= 0x10000 ? LD64(R(1)) : 0));
+        rt_backtrace_n(c, "trapbt", 32);
         trap_classify(t);
         /* a background thread that jumps into the void (a corrupt callback in telemetry, say) ends alone, as an
            unhandled fault there would, instead of taking the game down */
