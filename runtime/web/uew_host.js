@@ -570,6 +570,7 @@ addToLibrary({
   uew_mf_open__sig: 'iiiii',
   uew_mf_open: function (codec, w, h, stride) {
     const M = Module.uewMf || (Module.uewMf = { n: 0, s: new Map() });
+    if (M.dbg === undefined) M.dbg = typeof location !== 'undefined' && /[?&]mfdebug=1(&|$)/.test(location.search);
     if (!Module.uewMfUtil) {
       const U = {};
       // walk Annex B NAL units: cb(nal_type, payload_start, payload_end) with absolute offsets into b
@@ -631,18 +632,18 @@ addToLibrary({
       if (codec === 0 && typeof VideoDecoder === 'function') {
         st.dec = new VideoDecoder({
             output: f => {
-                if (!M.outLogged) { M.outLogged = 1; console.log('[mf] video output callback entered fmt=' + f.format + ' ts=' + f.timestamp); }
+                if (!M.outLogged) { M.outLogged = 1; if (M && M.dbg) console.log('[mf] video output callback entered fmt=' + f.format + ' ts=' + f.timestamp); }
                 let rect; try { rect = f.visibleRect; } catch (e) { rect = { x: 0, y: 0, width: f.codedWidth, height: f.codedHeight }; }
                 const w = rect.width, h = rect.height, fmt = f.format;
-                if (fmt !== 'I420' && fmt !== 'NV12') { if (!M.fmtLogged) { M.fmtLogged = 1; console.log('[mf] decoder output format ' + fmt + ' unsupported'); } f.close(); return; }
+                if (fmt !== 'I420' && fmt !== 'NV12') { if (!M.fmtLogged) { M.fmtLogged = 1; if (M && M.dbg) console.log('[mf] decoder output format ' + fmt + ' unsupported'); } f.close(); return; }
                 let buf; try { buf = new Uint8Array(f.allocationSize({ rect })); } catch (e) { f.close(); return; }
                 const item = { buf, layout: null, w, h, fmt, ts: f.timestamp, dur: f.duration || 0 };
                 st.outCount = (st.outCount || 0) + 1;
-                console.log('[mf] video output #' + st.outCount + ' ' + w + 'x' + h + ' fmt=' + fmt + ' ts=' + f.timestamp + ' dur=' + f.duration);
+                if (M && M.dbg) console.log('[mf] video output #' + st.outCount + ' ' + w + 'x' + h + ' fmt=' + fmt + ' ts=' + f.timestamp + ' dur=' + f.duration);
                 st.ready.push(item);
                 f.copyTo(buf, { rect }).then(layout => { item.layout = layout; f.close(); }, () => { f.close(); st.err = true; });
             },
-            error: e => { st.err = true; console.log('[mf] VideoDecoder error: ' + (e && e.message)); },
+            error: e => { st.err = true; if (M && M.dbg) console.log('[mf] VideoDecoder error: ' + (e && e.message)); },
         });
       } else if (codec === 2 && typeof AudioDecoder === 'function') {
         st.dec = new AudioDecoder({
@@ -651,17 +652,17 @@ addToLibrary({
                   const ch = a.numberOfChannels, frames = a.numberOfFrames;
                   const buf = new Float32Array(frames * ch);
                   for (let c = 0; c < ch; c++) a.copyTo(buf.subarray(c * frames, (c + 1) * frames), { planeIndex: c, format: 'f32-planar' });
-                  if (!M.aoutLogged) { M.aoutLogged = 1; console.log('[mf] audio output first: ' + frames + ' frames ' + ch + 'ch ' + a.sampleRate + 'Hz fmt=' + a.format + ' ts=' + a.timestamp + ' dur=' + a.duration); }
+                  if (!M.aoutLogged) { M.aoutLogged = 1; if (M && M.dbg) console.log('[mf] audio output first: ' + frames + ' frames ' + ch + 'ch ' + a.sampleRate + 'Hz fmt=' + a.format + ' ts=' + a.timestamp + ' dur=' + a.duration); }
                   st.ready.push({ audio: true, buf, frames, ch, sr: a.sampleRate, ts: a.timestamp, dur: a.duration || 0, layout: true });
-                } catch (e) { if (!M.aerrLogged) { M.aerrLogged = 1; console.log('[mf] AudioData copy error: ' + e); } }
+                } catch (e) { if (!M.aerrLogged) { M.aerrLogged = 1; if (M && M.dbg) console.log('[mf] AudioData copy error: ' + e); } }
                 try { a.close(); } catch (e) {}
             },
-            error: e => { st.err = true; if ((M.aerrLogged || 0) < 4) { M.aerrLogged = (M.aerrLogged || 0) + 1; console.log('[mf] AudioDecoder error: ' + (e && e.message)); } },
+            error: e => { st.err = true; if ((M.aerrLogged || 0) < 4) { M.aerrLogged = (M.aerrLogged || 0) + 1; if (M && M.dbg) console.log('[mf] AudioDecoder error: ' + (e && e.message)); } },
         });
       }
-    } catch (e) { st.err = true; if (!M.errLogged) { M.errLogged = 1; console.log('[mf] decoder create failed: ' + e); } }
+    } catch (e) { st.err = true; if (!M.errLogged) { M.errLogged = 1; if (M && M.dbg) console.log('[mf] decoder create failed: ' + e); } }
     M.s.set(id, st);
-    if (w && h) console.log('[mf] browser decoder open codec=' + codec + ' ' + w + 'x' + h);
+    if (w && h) if (M && M.dbg) console.log('[mf] browser decoder open codec=' + codec + ' ' + w + 'x' + h);
     return id;
   },
   uew_mf_audio_init__proxy: 'sync',
@@ -684,9 +685,9 @@ addToLibrary({
         st.dec.configure(cfg);
         st.configured = true;
       }
-      console.log('[mf] audio decoder configured: ' + st.codecStr + ' ' + st.sr + 'Hz ch=' + st.ch + ' asc=' + (asc ? Array.from(asc).map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('') : '-'));
+      if (M && M.dbg) console.log('[mf] audio decoder configured: ' + st.codecStr + ' ' + st.sr + 'Hz ch=' + st.ch + ' asc=' + (asc ? Array.from(asc).map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('') : '-'));
       return 1;
-    } catch (e) { console.log('[mf] audio configure failed: ' + e); return 0; }
+    } catch (e) { if (M && M.dbg) console.log('[mf] audio configure failed: ' + e); return 0; }
   },
   uew_mf_set_extra__proxy: 'sync',
   uew_mf_set_extra__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -703,11 +704,11 @@ addToLibrary({
       if (st.dec && !st.configured) {
         st.dec.configure({ codec: st.codecStr, optimizeForLatency: true, hardwareAcceleration: 'prefer-software', avc: { format: 'annexb' } });
         st.configured = true;
-        console.log('[mf] video configured: ' + st.codecStr + ' state=' + st.dec.state);
+        if (M && M.dbg) console.log('[mf] video configured: ' + st.codecStr + ' state=' + st.dec.state);
       }
-      console.log('[mf] extra: ' + st.codecStr + ' ' + st.w + 'x' + st.h);
+      if (M && M.dbg) console.log('[mf] extra: ' + st.codecStr + ' ' + st.w + 'x' + st.h);
       return ((st.w & 0xffff) << 16) | (st.h & 0xffff);
-    } catch (e) { console.log('[mf] sps parse failed: ' + e); return 0; }
+    } catch (e) { if (M && M.dbg) console.log('[mf] sps parse failed: ' + e); return 0; }
   },
   uew_mf_decode__proxy: 'sync',
   uew_mf_decode__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -717,14 +718,14 @@ addToLibrary({
     if (!st || st.err || !st.dec) return -1;
     if (st.codec === 2) {
       try {
-        if (!st.configured) { if (!M.anoCfg) { M.anoCfg = 1; console.log('[mf] audio decode before configure'); } return -1; }
+        if (!st.configured) { if (!M.anoCfg) { M.anoCfg = 1; if (M && M.dbg) console.log('[mf] audio decode before configure'); } return -1; }
         const data = HEAPU8.slice(p, p + n);
         const init = { type: 'key', timestamp: tsUs < 0 ? 0 : tsUs, data };
         if (durUs > 0) init.duration = durUs;
         st.dec.decode(new EncodedAudioChunk(init));
-        if (!st.inLogged) { st.inLogged = 1; console.log('[mf] audio first input len=' + n + ' ts=' + tsUs + ' dur=' + durUs + ' hdr=' + Array.from(data.subarray(0, Math.min(8, data.length))).map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('')); }
+        if (!st.inLogged) { st.inLogged = 1; if (M && M.dbg) console.log('[mf] audio first input len=' + n + ' ts=' + tsUs + ' dur=' + durUs + ' hdr=' + Array.from(data.subarray(0, Math.min(8, data.length))).map(function (x) { return ('0' + x.toString(16)).slice(-2); }).join('')); }
         return 0;
-      } catch (e) { if (!M.adecErr) { M.adecErr = 1; console.log('[mf] audio decode error: ' + e); } return -1; }
+      } catch (e) { if (!M.adecErr) { M.adecErr = 1; if (M && M.dbg) console.log('[mf] audio decode error: ' + e); } return -1; }
     }
     if (st.codec !== 0 || !st.dec || !Module.uewMfUtil) return -1;
     try {
@@ -737,14 +738,14 @@ addToLibrary({
         st.codecStr = info.codec; st.w = info.w; st.h = info.h;
         st.dec.configure({ codec: st.codecStr, optimizeForLatency: true, hardwareAcceleration: 'prefer-software', avc: { format: 'annexb' } });
         st.configured = true;
-        console.log('[mf] configured from stream: ' + st.codecStr + ' ' + st.w + 'x' + st.h);
+        if (M && M.dbg) console.log('[mf] configured from stream: ' + st.codecStr + ' ' + st.w + 'x' + st.h);
       }
       const init = { type: key ? 'key' : 'delta', timestamp: tsUs < 0 ? 0 : tsUs, data };
       if (durUs > 0) init.duration = durUs;
       st.dec.decode(new EncodedVideoChunk(init));
-      if (!st.inLogged) { st.inLogged = 1; console.log('[mf] video first input len=' + n + ' key=' + key + ' ts=' + tsUs + ' state=' + st.dec.state + ' q=' + st.dec.decodeQueueSize); }
+      if (!st.inLogged) { st.inLogged = 1; if (M && M.dbg) console.log('[mf] video first input len=' + n + ' key=' + key + ' ts=' + tsUs + ' state=' + st.dec.state + ' q=' + st.dec.decodeQueueSize); }
       return 0;
-    } catch (e) { st.err = true; if (!M.errLogged) { M.errLogged = 1; console.log('[mf] decode error: ' + e); } return -1; }
+    } catch (e) { st.err = true; if (!M.errLogged) { M.errLogged = 1; if (M && M.dbg) console.log('[mf] decode error: ' + e); } return -1; }
   },
   uew_mf_peek__proxy: 'sync',
   uew_mf_peek__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -755,7 +756,7 @@ addToLibrary({
       const now = performance.now();
       if (!st.lastLog || now - st.lastLog > 1500) {
         st.lastLog = now; st.peekLogs = (st.peekLogs || 0) + 1;
-        if (st.peekLogs <= 12) console.log('[mf] video status t=' + Math.round(now) + ' state=' + st.dec.state + ' q=' + st.dec.decodeQueueSize + ' ready=' + st.ready.length + ' in=' + (st.inCount || 0) + ' out=' + (st.outCount || 0));
+        if (st.peekLogs <= 12) if (M && M.dbg) console.log('[mf] video status t=' + Math.round(now) + ' state=' + st.dec.state + ' q=' + st.dec.decodeQueueSize + ' ready=' + st.ready.length + ' in=' + (st.inCount || 0) + ' out=' + (st.outCount || 0));
       }
     }
     const f = st && st.ready.length ? st.ready[0] : null;

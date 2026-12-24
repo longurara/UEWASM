@@ -277,12 +277,10 @@
   };
   F.boot = () => {
     try {
-      const q = new URLSearchParams(location.search);
-      if (q.get("audiox2")) {
-        F.addVirtual("/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/Engine.ini",
-          "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n");
-        console.log("[files] virtual config override: AudioMixerXAudio2");
-      }
+      // PUKEY_GODDESS_SHOT_TRICK: UE 5.8 defaults to AudioMixerWasapi, whose device cache is not usable here; the
+      // XAudio2 platform path (with the device-info shims in hle_gamehooks.c) opens the stream reliably.
+      F.addVirtual("/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/Engine.ini",
+        "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n");
     } catch (e) { console.log("[files] override failed: " + e); }
     T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
     let saved = "";

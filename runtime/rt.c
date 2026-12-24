@@ -227,9 +227,6 @@ static int size_class(uint64_t n)
 static uint64_t heap_req, heap_held, heap_binned, heap_big;
 void g_heap_stats(uint64_t* req, uint64_t* held, uint64_t* binned, uint64_t* big) { mem_lock(); *req = heap_req; *held = heap_held; *binned = heap_binned; *big = heap_big; mem_unlock(); }
 
-static uint64_t recfree[1024];
-static unsigned recfree_i, recfree_n;
-static int dbgfree_flag(void) { static int v = -1; if (v < 0) v = host_query_flag("mfdebug"); return v; }
 static uint64_t g_alloc_nl(uint64_t n)
 {
     if (n == 0) n = 1;
@@ -260,7 +257,6 @@ static uint64_t g_alloc_nl(uint64_t n)
     }
     ST64(blk, n);
     ST64(blk + 8, (uint64_t)k);
-    if (dbgfree_flag() && n == 40) host_log("[galloc40] p=%llx thread=%u k=%d", (unsigned long long)(blk + 16), sched_current_id(), k);
     return blk + 16;
 }
 
@@ -293,13 +289,6 @@ static void bin_put(uint64_t blk)
 static void g_free_nl(uint64_t p)
 {
     if (!p) return;
-    if (dbgfree_flag()) {
-        uint64_t blk0 = p - 16, sz0 = LD64(blk0);
-        for (unsigned i = 0; i < recfree_n && i < 1024; i++)
-            if (recfree[(recfree_i + 1023 - i) & 1023] == blk0) { host_log("[gfree] DOUBLE FREE blk=%llx n=%llu thread=%u", (unsigned long long)blk0, (unsigned long long)sz0, sched_current_id()); break; }
-        if (sz0 == 40) host_log("[gfree40] blk=%llx thread=%u", (unsigned long long)blk0, sched_current_id());
-        recfree[recfree_i++ & 1023] = blk0; if (recfree_n < 1024) recfree_n++;
-    }
     int k = (int)LD64(p - 8);
     heap_req -= LD64(p - 16);
     if (k == BIG) { uint64_t len; if (g_pages_query(p - 16, &len)) { heap_held -= len; heap_big -= len; } g_pages_free(p - 16); return; }
@@ -783,9 +772,6 @@ void rt_call(CPU* c, uint64_t t)
     if (!f) {
         host_log("[trap] call to %llx from %llx (thread %u)", (unsigned long long)t, (unsigned long long)LDP(R(4)), sched_current_id());
         trap_classify(t);
-        host_log("[trapdump] r0=%llx r1=%llx r2=%llx r3=%llx r8=%llx | [r1]=%llx [r1+8]=%llx [t]=%llx [t+8]=%llx", (unsigned long long)R(0), (unsigned long long)R(1), (unsigned long long)R(2), (unsigned long long)R(3), (unsigned long long)R(8),
-                 (unsigned long long)(R(1) >= 0x10000 ? LD64(R(1)) : 0), (unsigned long long)(R(1) >= 0x10000 ? LD64(R(1) + 8) : 0),
-                 (unsigned long long)(t >= 0x10000 ? LD64(t) : 0), (unsigned long long)(t >= 0x10000 ? LD64(t + 8) : 0));
         /* a background thread that jumps into the void (a corrupt callback in telemetry, say) ends alone, as an
            unhandled fault there would, instead of taking the game down */
         if (!sched_is_main()) { host_log("[trap] thread %u ended", sched_current_id()); sched_exit_current(c, 0xC0000005); return; }
