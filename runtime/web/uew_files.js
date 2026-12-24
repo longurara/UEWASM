@@ -277,10 +277,22 @@
   };
   F.boot = () => {
     try {
+      const q = new URLSearchParams(location.search);
       // PUKEY_GODDESS_SHOT_TRICK: UE 5.8 defaults to AudioMixerWasapi, whose device cache is not usable here; the
       // XAudio2 platform path (with the device-info shims in hle_gamehooks.c) opens the stream reliably.
-      F.addVirtual("/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/Engine.ini",
+      const cfg = "/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/";
+      F.addVirtual(cfg + "Engine.ini",
         "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n");
+      // ?lowq=1 / lowq=med: force low or medium scalability (faster on weak GPUs; shadows stay at medium as UE expects)
+      if (q.get("lowq")) {
+        const lv = q.get("lowq") === "med" ? 1 : 0;
+        const groups = ["ShadowQuality=1", "PostProcessQuality=" + lv, "EffectsQuality=" + lv, "FoliageQuality=" + lv,
+          "ViewDistanceQuality=" + lv, "AntiAliasingQuality=" + lv, "ReflectionQuality=" + lv, "GlobalIlluminationQuality=" + lv,
+          "ShadingQuality=" + lv, "LandscapeQuality=" + lv].join("\n");
+        F.addVirtual(cfg + "GameUserSettings.ini", "[ScalabilityGroups]\n" + groups + "\n");
+        F.addVirtual(cfg + "Scalability.ini", "[PostProcessQuality@0]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n" +
+          "[PostProcessQuality@1]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n");
+      }
     } catch (e) { console.log("[files] override failed: " + e); }
     T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
     let saved = "";
