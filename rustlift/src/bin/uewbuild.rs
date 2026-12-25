@@ -540,9 +540,10 @@ fn shell(j: &Value) {
         fs::write(web.join("coi-sw.js"), COI_SW).unwrap_or_else(|e| die(&format!("coi-sw.js: {e}")));
     } else {
         if !html.contains(GAME_JS_TAG) { die("shell.html: game.js script tag not found"); }
-        // preflight always runs (WebGPU; plus Memory64 only for 64-bit memory builds); wasm32 builds set uewMem32
+        // preflight always runs (WebGPU; plus Memory64 only for 64-bit memory builds); wasm32 builds set uewMem32.
+        // mem64-check.html already ends with the loader that requests game.js only when window.uewEnvOk is set.
         let pre = if mem64 { MEM64_CHECK.to_string() } else { format!("<script>window.uewMem32 = true;</script>\n{}", MEM64_CHECK) };
-        html = html.replace(GAME_JS_TAG, &format!("{pre}<script>if (window.uewEnvOk) document.write('<script src=\"game.js\"><\\/script>');</script>"));
+        html = html.replace(GAME_JS_TAG, &pre);
         let _ = fs::remove_file(web.join("coi-sw.js"));
     }
     fs::write(web.join("index.html"), html).unwrap_or_else(|e| die(&format!("index.html: {e}")));
