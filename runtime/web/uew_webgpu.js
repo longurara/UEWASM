@@ -225,6 +225,7 @@ ${P.shaders.get(sh)}`); break; }
       const uf = (v, mb) => { const e = v >> mb, m = v & ((1 << mb) - 1); return e === 0 ? m / (1 << mb) * Math.pow(2, -14) : e === 31 ? Infinity : (1 + m / (1 << mb)) * Math.pow(2, e - 15); };
       const out = [];
       for (const r of cap.reads) {
+        if (!r) { out.push(null); continue; }
         await r.buf.mapAsync(GPUMapMode.READ);
         const raw = new Uint8Array(r.buf.getMappedRange().slice(0));
         r.buf.unmap(); r.buf.destroy();
@@ -594,7 +595,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (d.swizzle && g.features.has("texture-component-swizzle")) desc.swizzle = d.swizzle;
     try {
       const v = t.createView(desc);
-      if (g.capFrame) { v.__tex = t; v.__mip = d.mip; v.__layer = d.layer; }
+      v.__tex = t; v.__mip = d.mip; v.__layer = d.layer;
       return g.add(v);
     } catch (e) { if (g.errors++ < 40) console.log("[webgpu] view " + e.message); return 0; }
   },
@@ -1262,8 +1263,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       });
     }
     g.frames++;
-    if (g.capFrame && window.uewCaptureFrame) g.capFrame = window.uewCaptureFrame | 0;
-    if (g.cap && g.frames === g.capFrame) { const c = g.cap; g.cap = null; g.capFinish(c); }
+    if (window.uewCaptureFrame) g.capFrame = window.uewCaptureFrame | 0;
+    if (g.cap && g.frames === g.capFrame) { const c = g.cap; g.cap = null; g.capFinish(c).catch(e => console.log("[webgpu] capture failed: " + (e && e.message || e))); }
     if (g.capFrame && g.frames === g.capFrame - 1) g.cap = { events: [], reads: [], cur: null, perDraw: [], px: [] };
     if (g.frames === 1 || g.frames % 600 === 0) {
       const s = g.skip;
