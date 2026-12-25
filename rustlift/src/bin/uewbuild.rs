@@ -394,9 +394,13 @@ fn compile(j: &Value) {
         link.push("-msimd128".into());
     }
     link.extend([format!("@{}", orsp.display()), "-o".into(), web.join("game.js").to_string_lossy().into_owned()]);
-    /* UEW_INITIAL_MEMORY overrides the starting wasm memory for a run (default 64 MB; it grows on demand) */
+    /* UEW_MEM_GROWTH_CAP: how far wasm memory growth may over-reserve ahead of use (emscripten default 96 MB; each
+       growth step then leaves up to that much unused slack in the wasm heap). UEW_INITIAL_MEMORY overrides the starting
+       wasm memory for a run (default 64 MB; it grows on demand) */
     let init_mem = std::env::var("UEW_INITIAL_MEMORY").unwrap_or_else(|_| "64MB".into());
-    link.extend(["-sALLOW_MEMORY_GROWTH=1".into(), format!("-sINITIAL_MEMORY={}", init_mem), format!("-sMAXIMUM_MEMORY={}", if mem64 { "16GB" } else { "4GB" })]);
+    let growth_cap = std::env::var("UEW_MEM_GROWTH_CAP").unwrap_or_else(|_| "8MB".into());
+    link.extend(["-sALLOW_MEMORY_GROWTH=1".into(), format!("-sINITIAL_MEMORY={}", init_mem), format!("-sMAXIMUM_MEMORY={}", if mem64 { "16GB" } else { "4GB" }),
+                 format!("-sMEMORY_GROWTH_GEOMETRIC_CAP={}", growth_cap)]);
     if mem64 {
         link.push("-sMEMORY64=1".into());
     }

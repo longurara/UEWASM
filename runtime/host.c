@@ -80,6 +80,14 @@ uint64_t host_time_100ns(void)
     return ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100;
 }
 
+/* debug: live green-thread native stacks (the runtime heap's main consumer) and the deepest stack use seen */
+static int hctx_live, hctx_peak_live;
+static uint64_t hctx_bytes, hctx_peak_bytes, hctx_max_used;
+void host_ctx_stats(int* live, int* peak_live, uint64_t* bytes, uint64_t* peak_bytes, uint64_t* max_used)
+{
+    *live = hctx_live; *peak_live = hctx_peak_live; *bytes = hctx_bytes; *peak_bytes = hctx_peak_bytes; *max_used = hctx_max_used;
+}
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -99,7 +107,7 @@ void host_sleep_ms(uint32_t ms) { Sleep(ms); }
 void host_idle(uint64_t ns) { Sleep((DWORD)(ns / 1000000)); }
 #elif defined(__EMSCRIPTEN__)
 #include <emscripten/stack.h>
-typedef struct HCtx { int id; uintptr_t sp, top; void (*fn)(void*); void* arg; void* mem; } HCtx;
+typedef struct HCtx { int id; uintptr_t sp, top, low; void (*fn)(void*); void* arg; void* mem; size_t size; } HCtx;
 void _emscripten_stack_restore(uintptr_t);
 /* per host thread: with real threads every core switches its own coroutines */
 static _Thread_local HCtx main_hctx;
@@ -133,6 +141,12 @@ void* host_ctx_new(void (*entry)(void*), void* arg, size_t stack)
     c->mem = mem;
     memset(mem, 0xA5, 256);     /* canary: a coroutine that runs off the bottom of its native stack overwrites it */
     c->top = ((uintptr_t)mem + stack - 64) & ~(uintptr_t)15;
+    c->low = c->top;
+    c->size = stack;
+    hctx_live++;
+    hctx_bytes += stack;
+    if (hctx_live > hctx_peak_live) hctx_peak_live = hctx_live;
+    if (hctx_bytes > hctx_peak_bytes) hctx_peak_bytes = hctx_bytes;
     c->fn = entry;
     c->arg = arg;
     return c;
@@ -144,6 +158,8 @@ void host_ctx_switch(void* to)
     if (t == me) return;
     me->sp = emscripten_stack_get_current();
     if (me->mem) {
+        if (me->sp < me->low) me->low = me->sp;
+        { size_t used = me->top - me->low; if (used > hctx_max_used) hctx_max_used = used; }
         static int said;
         const uint8_t* m = me->mem;
         for (int i = 0; i < 256; i++) if (m[i] != 0xA5) { if (said++ < 10) host_log("[stack] coroutine %d overflowed its native stack (lowest sp %p)", me->id, (void*)me->sp); break; }
@@ -160,6 +176,7 @@ void host_ctx_free(void* ctx)
     HCtx* c = ctx;
     if (!c || c == &main_hctx || c == cur_hctx) return;
     uew_js_ctx_drop(c->id);
+    if (c->size) { hctx_live--; hctx_bytes -= c->size; }
     free(c->mem);
     free(c);
 }

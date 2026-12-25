@@ -121,7 +121,7 @@ static void create_fiber(CPU* c, uint64_t size, uint64_t start, uint64_t data)
     f->stack = g_alloc(size);
     ST64(f->guest + 8, size);
     f->start = start;
-    f->hctx = host_ctx_new(fiber_entry, f, 2u << 20);
+    f->hctx = host_ctx_new(fiber_entry, f, 1u << 20);
     if (!f->stack || !f->hctx) { fib_free(f); hle_set_error(8); RET(0); return; }
     RET(f->guest);
 }

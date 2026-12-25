@@ -101,7 +101,7 @@ GThread* sched_create(uint64_t start, uint64_t param, int suspended)
     t->stack = stack;
     t->cpu->gsbase = rt_make_teb(stack, stack_size, t->tid);
     t->cpu->r[4] = (stack + stack_size - 64) & ~15ull;
-    t->ctx = host_ctx_new(thread_entry, t, 4u << 20);
+    t->ctx = host_ctx_new(thread_entry, t, 1u << 20);
     if (!t->ctx) {
         host_log("[thread] can't create host context; thread %d won't run", t->tid);
         return t;
@@ -138,7 +138,7 @@ int sched_call_deep(CPU* c, uint64_t target)
     d.target = target;
     d.back = me->ctx;
     d.prev = me->deep_top;
-    void* ctx = host_ctx_new(deep_entry, &d, 8u << 20);
+    void* ctx = host_ctx_new(deep_entry, &d, 2u << 20);
     if (!ctx) return 0;
     static int said;
     if (!said++) host_log("[thread] deep guest call chain: continuing on a fresh host stack");

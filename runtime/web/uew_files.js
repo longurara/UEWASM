@@ -278,6 +278,9 @@
   F.boot = () => {
     try {
       const q = new URLSearchParams(location.search);
+      // low memory mode also trims the JS-side file block cache (682 MB default) unless ?cachemb= asks for a size:
+      // evicted blocks are re-fetched from the (local) server on demand, so a smaller cache costs load time, not correctness
+      if (q.get("lowq") && !q.get("cachemb")) F.cacheMax = 256 << 20;
       // PUKEY_GODDESS_SHOT_TRICK: UE 5.8 defaults to AudioMixerWasapi, whose device cache is not usable here; the
       // XAudio2 platform path (with the device-info shims in hle_gamehooks.c) opens the stream reliably.
       const cfg = "/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/";

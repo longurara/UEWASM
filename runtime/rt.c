@@ -1499,6 +1499,7 @@ static int load_image(const char* path)
 }
 
 uint64_t g_teb, g_peb, g_exe_base;
+uint64_t g_wasm_pre_mem, g_wasm_post_mem;
 
 void hle_vpx_init(void);
 void uew_game_hooks(void);
@@ -1514,8 +1515,10 @@ int rt_main(int argc, char** argv, const char* image_path)
        it truncates */
     if (RT_G32 && MEM_SIZE > (4ull << 30)) MEM_SIZE = 4ull << 30;
 #ifdef __EMSCRIPTEN__
+    g_wasm_pre_mem = (uint64_t)__builtin_wasm_memory_size(0) << 16;
     /* fresh wasm memory is already zero; calloc would memset (and commit) all of it */
     MEM = (uint8_t*)malloc((size_t)MEM_SIZE);
+    g_wasm_post_mem = (uint64_t)__builtin_wasm_memory_size(0) << 16;
 #else
     MEM = (uint8_t*)calloc(1, (size_t)MEM_SIZE);
 #endif

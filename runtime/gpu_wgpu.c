@@ -339,9 +339,10 @@ static uint32_t g_submits = 1;
 static uint8_t* ring;
 /* the constant ring runs on across frames: a constant buffer the game has not touched keeps its copy until the ring wraps
    over it (ring_gen counts wraps) */
-/* 32 MB holds ~60 frames of a busy game's constants and uploads; it was 64 MB, all of which ends up in RAM once the ring
-   has wrapped (and as much again in video memory) */
-static uint32_t ring_size = 32u << 20, ring_used, ring_gen;
+/* 16 MB holds ~30 frames of a busy game's constants and uploads; it was 64 MB, all of which ends up in RAM once the ring
+   has wrapped (and as much again in video memory). Green-thread native stacks are small too (measured deepest use 2 KB:
+   lifted code runs on the guest stack in guest memory, the host stack only carries the runtime's own C frames) */
+static uint32_t ring_size = 16u << 20, ring_used, ring_gen;
 static int pass_open;
 static int expand_bufs = -1;
 /* why open passes end (source line), for the per-frame report */
@@ -2901,13 +2902,18 @@ static void present(GpuRes* bb, uint32_t w, uint32_t h)
           if (t0) host_log("[fps] %llu frames: %.1f fps", (unsigned long long)frames, 600e9 / (double)(now - t0));
           t0 = now;
           extern uint64_t MEM_SIZE, g_shader_count, g_shader_bytes, g_res_live, g_shader_distinct, g_shader_distinct_bytes;
+          extern uint64_t g_wasm_pre_mem, g_wasm_post_mem;
           host_log("[mem] game memory %llu MB in use, %llu MB at most, of %llu MB; wasm memory %llu MB", (unsigned long long)(g_mem_used() >> 20),
                    (unsigned long long)(g_mem_peak() >> 20), (unsigned long long)(MEM_SIZE >> 20), (unsigned long long)(__builtin_wasm_memory_size(0) >> 4));
           /* the runtime's share: the wasm memory beyond the game's (mallinfo would walk the whole heap to say it) */
-          host_log("[mem] runtime heap %llu MB (game memory excluded); %llu shaders, %llu distinct (%llu MB bytecode, %llu MB distinct; %llu drawn so far, %llu MB reflection), buffer shadows %llu MB, %llu buffers and textures (%llu MB of records)",
-                   (unsigned long long)((((uint64_t)__builtin_wasm_memory_size(0) << 16) - MEM_SIZE) >> 20), (unsigned long long)g_shader_count, (unsigned long long)g_shader_distinct,
+          { int hl, hp; uint64_t hb, hpb, hu; void host_ctx_stats(int*, int*, uint64_t*, uint64_t*, uint64_t*); host_ctx_stats(&hl, &hp, &hb, &hpb, &hu);
+          host_log("[mem] runtime heap %llu MB (game memory excluded); wasm before/after MEM %llu/%llu MB; green ctx %d live (peak %d), %llu MB native stacks (peak %llu MB, deepest %llu KB); %llu shaders, %llu distinct (%llu MB bytecode, %llu MB distinct; %llu drawn so far, %llu MB reflection), buffer shadows %llu MB, %llu buffers and textures (%llu MB of records)",
+                   (unsigned long long)((((uint64_t)__builtin_wasm_memory_size(0) << 16) - MEM_SIZE) >> 20),
+                   (unsigned long long)(g_wasm_pre_mem >> 20), (unsigned long long)(g_wasm_post_mem >> 20),
+                   hl, hp, (unsigned long long)(hb >> 20), (unsigned long long)(hpb >> 20), (unsigned long long)(hu >> 10),
+                   (unsigned long long)g_shader_count, (unsigned long long)g_shader_distinct,
                    (unsigned long long)(g_shader_bytes >> 20), (unsigned long long)(g_shader_distinct_bytes >> 20), (unsigned long long)st_reflected, (unsigned long long)(st_reflected * sizeof(DxWgsl) >> 20), (unsigned long long)(st_shadow_bytes >> 20),
-                   (unsigned long long)g_res_live, (unsigned long long)(g_res_live * sizeof(GpuRes) >> 20));
+                   (unsigned long long)g_res_live, (unsigned long long)(g_res_live * sizeof(GpuRes) >> 20)); }
           { uint64_t rq, hd, bn, bg; void g_heap_stats(uint64_t*, uint64_t*, uint64_t*, uint64_t*); g_heap_stats(&rq, &hd, &bn, &bg);
             host_log("[mem] game heap (malloc/HeapAlloc): %llu MB asked for, %llu MB held (%llu MB in blocks of 64 KB and up), %llu MB free in size-class lists",
                      (unsigned long long)(rq >> 20), (unsigned long long)(hd >> 20), (unsigned long long)(bg >> 20), (unsigned long long)(bn >> 20)); }

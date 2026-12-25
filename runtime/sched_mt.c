@@ -231,7 +231,7 @@ int sched_run_main(int (*fn)(void*), void* arg)
     main_arg = arg;
     t->carrier = 1;
     t->lockd = 1;
-    t->ctx = host_ctx_new(main_entry, t, 8u << 20);
+    t->ctx = host_ctx_new(main_entry, t, 2u << 20);
     Carrier* k = &carriers[1];
     k->load += weight("GameThread");
     t->next = k->threads;
@@ -451,7 +451,7 @@ GThread* sched_create(uint64_t start, uint64_t param, int suspended)
     if (on_page(t->name)) best = 0;
     t->carrier = best;
     t->lockd = 1;
-    t->ctx = host_ctx_new(thread_entry, t, 4u << 20);
+    t->ctx = host_ctx_new(thread_entry, t, 1u << 20);
     if (!t->ctx) {
         host_log("[thread] can't create host context; thread %d won't run", t->tid);
         return t;
