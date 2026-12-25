@@ -141,6 +141,7 @@ addToLibrary({
       setInterval(() => sync(false), 80);
       addEventListener("resize", () => sync(true));
       function tStart(e) {
+        if (e.target && e.target.closest && e.target.closest("#uewFullBtn")) return;
         sync(false);
         if (walking) {
           const g = geom(); if (!g.r.width) return;
@@ -258,15 +259,22 @@ addToLibrary({
   js_audio_open: function (rate) {
     if (Module.uewAudio) return 1;
     if (typeof AudioContext === "undefined" || !globalThis.AudioWorkletNode) return 0;
-    const A = Module.uewAudio = { ctx: new AudioContext({ sampleRate: rate, latencyHint: "interactive" }), node: null, pushed: 0, start: -1, rate, pending: [] };
+    const A = Module.uewAudio = { ctx: new AudioContext({ sampleRate: rate, latencyHint: "playback" }), node: null, pushed: 0, start: -1, rate, pending: [], dbg: false, wu: null };
+    try { A.dbg = /[?&]audiodebug=1(&|$)/.test(location.search); } catch (e) {}
     const code = `class P extends AudioWorkletProcessor {
-        constructor() { super(); this.q = []; this.off = 0; this.port.onmessage = (e) => this.q.push(e.data); }
+        constructor() { super(); this.q = []; this.off = 0; this.empty = 0; this.frames = 0; this.last = 0; this.msgs = 0; this.port.onmessage = (e) => { this.q.push(e.data); this.msgs++; }; }
         process(inp, out) {
             const L = out[0][0], R = out[0][1] || out[0][0];
+            let empty = 0;
             for (let i = 0; i < L.length; i++) {
                 while (this.q.length && this.off >= this.q[0].length) { this.q.shift(); this.off = 0; }
-                if (!this.q.length) { L[i] = 0; R[i] = 0; continue; }
+                if (!this.q.length) { empty++; L[i] = 0; R[i] = 0; continue; }
                 const b = this.q[0]; L[i] = b[this.off]; R[i] = b[this.off + 1]; this.off += 2;
+            }
+            this.frames += L.length; this.empty += empty;
+            if (this.frames - this.last >= 4800) {
+                this.last = this.frames;
+                this.port.postMessage({ f: this.frames, e: this.empty, q: this.q.length, msgs: this.msgs, ct: currentTime });
             }
             return true;
         } }
@@ -275,6 +283,7 @@ addToLibrary({
     A.ctx.audioWorklet.addModule(url).then(() => {
         A.node = new AudioWorkletNode(A.ctx, "uew-out", { outputChannelCount: [2] });
         A.node.connect(A.ctx.destination);
+        A.node.port.onmessage = (e) => { A.wu = e.data; };
         for (const b of A.pending) A.node.port.postMessage(b, [b.buffer]);
         A.pending = [];
     });
@@ -295,7 +304,12 @@ addToLibrary({
     const played = (now - A.start) * A.rate;
     // the worklet ran dry: start counting again from now
     if (A.pushed < played) { A.start = now; A.pushed = 0; return 0; }
-    return Math.round(A.pushed - played);
+    const q = Math.round(A.pushed - played);
+    if (A.dbg && now - (A.dbgT || 0) >= 5) {
+        A.dbgT = now;
+        console.log(`[audio] state=${A.ctx.state} t=${now.toFixed(2)} queued=${(q / A.rate * 1000).toFixed(0)}ms base=${((A.ctx.baseLatency || 0) * 1000).toFixed(0)}ms pushed=${A.pushed} worklet=${JSON.stringify(A.wu)}`);
+    }
+    return q;
 },
   js_audio_restart__proxy: 'sync',
   js_audio_restart__deps: ['$UTF8ToString', '$stringToNewUTF8'],

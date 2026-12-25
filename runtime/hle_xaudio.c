@@ -409,7 +409,18 @@ static void mix_pass(CPU* c)
     }
 }
 
-/* the engine's own thread: keeps about 100 ms queued at the output, enough to ride out a long game frame */
+/* the engine's own thread: keeps the output queue topped up so a stalled main thread does not run the worklet dry.
+   ?audioq=MS changes the target (default 250 ms: enough for 100-250 ms loading/shader/video hitches) */
+static int audio_target_frames(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        int ms = host_query_int("audioq");
+        if (ms < 50 || ms > 2000) ms = 250;
+        n = RATE * ms / 1000;
+    }
+    return n;
+}
 static void audio_thread(CPU* c)
 {
     uint64_t last = 0, window = 0, longest = 0, mix_ns = 0;
@@ -417,12 +428,13 @@ static void audio_thread(CPU* c)
     sched_set_prio();
     for (;;) {
         int produced = 0;
+        int target = audio_target_frames();
         uint64_t now = host_ticks_ns();
         if (engine_running && master && last) {
             if (now - last > longest) longest = now - last;
             if (!host_audio_queued()) underruns++;
         }
-        while (engine_running && master && host_audio_queued() < RATE / 10 && produced < 12) { mix_pass(c); produced++; }
+        while (engine_running && master && host_audio_queued() < target && produced < target / PASS + 2) { mix_pass(c); produced++; }
         last = host_ticks_ns();
         mix_ns += last - now;
         if (!window) window = last;
@@ -1136,7 +1148,7 @@ static void wo_loop(CPU* c)
     static float out[2 * PASS];
     sched_set_prio();
     for (;;) {
-        if (!wo.open || wo.paused || !wo.qn || host_audio_queued() > RATE / 10) { sched_sleep(c, 5); continue; }
+        if (!wo.open || wo.paused || !wo.qn || host_audio_queued() > audio_target_frames()) { sched_sleep(c, 5); continue; }
         int n = 0;
         double step = (double)wo.rate / RATE;
         uint32_t fs = wo.ch * (wo.flt ? 4 : wo.bits / 8);

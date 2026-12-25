@@ -275,6 +275,102 @@
     }
     try { localStorage.setItem(T.key, runs.map(r => r.join(":")).join(",")); } catch (e) {}
   };
+  // ---- optional "download all game data" (no on-demand downloads during scene changes) --------------------------
+  // All real data blocks are fetched once into the block cache; the cache limit is raised so nothing is evicted.
+  F.enableFullCache = () => { F.cacheMax = Math.max(F.cacheMax, (F.totalBytes || 0) + (64 << 20)); };
+  F.updateFullBtn = () => {
+    const b = F.fullBtn; if (!b) return;
+    const mb = n => Math.round((n || 0) / 1048576);
+    if (F.fullState === "busy") { b.textContent = `Loading full game data... ${mb(F.fullDone)} / ${mb(F.totalBytes)} MB`; b.disabled = true; }
+    else if (F.fullState === "done") { b.textContent = `Full game data ready (${mb(F.totalBytes)} MB)`; b.classList.add("done"); b.disabled = true; }
+    else if (F.fullState === "err") { b.textContent = `Full download failed - click to retry`; b.classList.add("err"); b.classList.remove("done"); b.disabled = false; }
+    else { b.textContent = `Download all game data (${mb(F.totalBytes)} MB)`; b.classList.remove("done", "err"); b.disabled = false; }
+  };
+  F.preloadAll = async () => {
+    // Range requests group consecutive blocks of one 16 MB part, up to 8 MB each (about 140 requests for 1.09 GB)
+    const jobs = [];
+    for (const f of F.files) {
+      if (f.stub || f.mem) continue;
+      const L = layout(f);
+      let i = 0;
+      while (i < L.length) {
+        const part = L[i].part, off0 = L[i].off;
+        let j = i, bytes = 0;
+        while (j < L.length && L[j].part === part && (j === i || bytes + L[j].len <= (8 << 20))) { bytes += L[j].len; j++; }
+        const last = L[j - 1];
+        jobs.push({ f, part, b0: i, b1: j - 1, from: off0, to: last.off + last.len });
+        i = j;
+      }
+    }
+    const cached = j => { for (let b = j.b0; b <= j.b1; b++) if (!F.cache.has(key(j.f.id, b))) return false; return true; };
+    const jb = j => j.to - j.from;
+    const todo = jobs.filter(j => !cached(j));
+    F.fullDone = F.totalBytes - todo.reduce((a, j) => a + jb(j), 0);
+    F.updateFullBtn();
+    let next = 0, failed = null;
+    const worker = async () => {
+      for (;;) {
+        if (failed) return;
+        const j = todo[next++]; if (!j) return;
+        let ok = false, lastErr = null;
+        for (let attempt = 0; attempt < 4 && !ok; attempt++) {
+          try {
+            if (attempt) await new Promise(r => setTimeout(r, 500 << (attempt - 1)));
+            const r = await fetchPart(j.f.id, j.part, j.from, j.to);
+            let buf = r.buf;
+            if (r.status === 200 && buf.length >= j.to) buf = buf.subarray(j.from, j.to);
+            if (buf.length !== j.to - j.from) throw new Error(`HTTP ${r.status}: ${buf.length} bytes for ${url(j.f.id, j.part)}`);
+            const L = layout(j.f);
+            for (let b = j.b0; b <= j.b1; b++) {
+              const k = key(j.f.id, b);
+              if (F.cache.has(k)) continue;
+              const e = L[b];
+              put(k, await unpack(j.f, b, buf.subarray(e.off - j.from, e.off - j.from + e.len)));
+            }
+            ok = true;
+          } catch (e) { lastErr = e; }
+        }
+        if (!ok) { failed = lastErr || new Error("download failed"); return; }
+        F.fullDone = Math.min(F.totalBytes, (F.fullDone || 0) + jb(j));
+        F.updateFullBtn();
+      }
+    };
+    await Promise.all([worker(), worker(), worker(), worker()]);
+    if (failed) throw failed;
+  };
+  F.startPreload = () => {
+    if (!F.fullWanted) {
+      F.fullWanted = true;
+      try { localStorage.setItem("uewFull", "1"); } catch (e) {}
+    }
+    if (F.fullState === "busy" || F.fullState === "done") return;
+    F.enableFullCache();
+    F.fullState = "busy"; F.fullDone = 0; F.updateFullBtn();
+    F.preloadAll().then(() => {
+      F.fullState = "done"; F.updateFullBtn();
+      console.log(`[files] full game data loaded: ${F.cacheBytes >> 20} MB in cache (${F.totalBytes >> 20} MB of game data)`);
+    }, e => {
+      F.fullState = "err"; F.updateFullBtn();
+      console.log("[files] full game download failed: " + (e && e.message || e));
+    });
+  };
+  F.fullUI = () => {
+    if (typeof document === "undefined" || !document.body || F.fullOff) return;
+    if (!F.fullBtn) {
+      const css = document.createElement("style");
+      css.textContent = "#uewFullBtn { position: fixed; left: 50%; top: 8px; transform: translateX(-50%); z-index: 40; font: 600 12px/1.25 system-ui, sans-serif; color: #fff0f8; background: rgba(26,8,31,.72); border: 1px solid rgba(255,84,168,.65); border-radius: 999px; padding: 6px 12px; cursor: pointer; touch-action: manipulation; white-space: nowrap; -webkit-tap-highlight-color: transparent; } #uewFullBtn:hover { background: rgba(46,12,54,.85); } #uewFullBtn.done { border-color: rgba(120,255,170,.6); color: #c8ffd9; cursor: default; } #uewFullBtn.err { border-color: #ff6a6a; color: #ffd0d0; }";
+      document.head.appendChild(css);
+      const b = document.createElement("button");
+      b.id = "uewFullBtn"; b.type = "button";
+      b.title = "Download all game data once and keep it in memory: no downloads during scene changes (uses about 1.1 GB RAM)";
+      b.addEventListener("click", () => { if (F.fullState === "busy" || F.fullState === "done") return; F.startPreload(); });
+      document.body.appendChild(b);
+      F.fullBtn = b;
+    }
+    F.updateFullBtn();
+    if (F.fullWanted) F.startPreload();
+  };
+
   F.boot = () => {
     try {
       const q = new URLSearchParams(location.search);
@@ -302,6 +398,17 @@
         F.addVirtual(cfg + "Scalability.ini", "[PostProcessQuality@0]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n" +
           "[PostProcessQuality@1]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n");
       }
+      // ?full=1 (or the top button / remembered choice): download all real game data into memory up front;
+      // ?full=0 turns the automatic choice and button off
+      F.fullOff = q.get("full") === "0";
+      if (q.get("full") === "1") { try { localStorage.setItem("uewFull", "1"); } catch (e) {} }
+      else if (F.fullOff) { try { localStorage.setItem("uewFull", "0"); } catch (e) {} }
+      F.totalBytes = F.files.reduce((a, f) => a + (f.stub || f.mem ? 0 : f.size), 0);
+      let want = q.get("full") === "1";
+      if (q.get("full") === null) { try { want = localStorage.getItem("uewFull") === "1"; } catch (e) {} }
+      F.fullWanted = want && !F.fullOff;
+      if (F.fullWanted) F.enableFullCache();
+      F.fullUI();
     } catch (e) { console.log("[files] override failed: " + e); }
     T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
     let saved = "";
