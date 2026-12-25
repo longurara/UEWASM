@@ -705,7 +705,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       const bg = g.device.createBindGroup({ layout, entries });
       if (g.capFrame) bg.__sz = JSON.parse(UTF8ToString(jsonPtr)).filter(e => e.ring).map(e => [e.b, e.off || -1, e.size]);
       if (g.capFrame) { const js = JSON.parse(UTF8ToString(jsonPtr));
-        bg.__r = entries.map((e, i) => e.resource && e.resource.__tex ? e.resource.__tex.__id : e.resource && e.resource.buffer ? (js[i].buf !== undefined ? `b${js[i].buf}@${js[i].off || 0}+${js[i].size || 0}` : "b") : e.resource instanceof GPUSampler ? "s" : "?"); }
+        bg.__r = entries.map((e, i) => e.binding + "#" + (e.resource && e.resource.__tex ? ("t" + e.resource.__tex.__id) : e.resource && e.resource.buffer ? (js[i].buf !== undefined ? `b${js[i].buf}@${js[i].off || 0}+${js[i].size || 0}` : "b") : e.resource instanceof GPUSampler ? "s" : "?")); }
       return g.add(bg);
     }
     catch (e) { if (g.errors++ < 40) console.log("[webgpu] bind group " + e.message); return 0; }
@@ -732,8 +732,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     }
     try {
       const bg = g.device.createBindGroup({ layout, entries });
-      if (g.capFrame) bg.__r = entries.map((e, i) => e.resource && e.resource.__tex ? e.resource.__tex.__id : e.resource && e.resource.buffer
-        ? (HEAP32[ptr / 4 + 7 * i + 1] == 1 ? `b${HEAP32[ptr / 4 + 7 * i + 2]}@${e.resource.offset}+${e.resource.size}` : "b") : e.resource instanceof GPUSampler ? "s" : "?");
+      if (g.capFrame) bg.__r = entries.map((e, i) => e.binding + "#" + (e.resource && e.resource.__tex ? ("t" + e.resource.__tex.__id) : e.resource && e.resource.buffer
+        ? (HEAP32[ptr / 4 + 7 * i + 1] == 1 ? `b${HEAP32[ptr / 4 + 7 * i + 2]}@${e.resource.offset}+${e.resource.size}` : "b") : e.resource instanceof GPUSampler ? "s" : "?"));
       return g.add(bg);
     }
     catch (e) { if (g.errors++ < 40) console.log("[webgpu] bind group " + e.message); return 0; }
