@@ -80,6 +80,22 @@ uint64_t host_time_100ns(void)
     return ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull + (uint64_t)ts.tv_nsec / 100;
 }
 
+#ifdef __EMSCRIPTEN__
+/* ?bigalloc=1: log allocations of 4 MB and up from the runtime's C code (linked with -Wl,--wrap=malloc,calloc,realloc) */
+extern void* __real_malloc(size_t);
+extern void* __real_calloc(size_t, size_t);
+extern void* __real_realloc(void*, size_t);
+static void big_note(const char* what, size_t n, void* p)
+{
+    static int on = -1;
+    if (on < 0) on = host_query_flag("bigalloc");
+    if (on && n >= (4u << 20)) host_log("[bigalloc] %s %zu bytes (%.1f MB) = %p, wasm %llu MB", what, n, n / 1048576.0, p, (unsigned long long)(((uint64_t)__builtin_wasm_memory_size(0) << 16) >> 20));
+}
+void* __wrap_malloc(size_t n) { void* p = __real_malloc(n); big_note("malloc", n, p); return p; }
+void* __wrap_calloc(size_t a, size_t b) { void* p = __real_calloc(a, b); big_note("calloc", a * b, p); return p; }
+void* __wrap_realloc(void* q, size_t n) { void* p = __real_realloc(q, n); big_note("realloc", n, p); return p; }
+#endif
+
 /* debug: live green-thread native stacks (the runtime heap's main consumer) and the deepest stack use seen */
 static int hctx_live, hctx_peak_live;
 static uint64_t hctx_bytes, hctx_peak_bytes, hctx_max_used;
@@ -147,6 +163,8 @@ void* host_ctx_new(void (*entry)(void*), void* arg, size_t stack)
     hctx_bytes += stack;
     if (hctx_live > hctx_peak_live) hctx_peak_live = hctx_live;
     if (hctx_bytes > hctx_peak_bytes) hctx_peak_bytes = hctx_bytes;
+    { static int mb = -1; if (mb < 0) mb = host_query_flag("memboot");
+      if (mb) host_log("[memboot] ctx #%d (%zu KB, live %d): wasm %llu MB", c->id, stack >> 10, hctx_live, (unsigned long long)(((uint64_t)__builtin_wasm_memory_size(0) << 16) >> 20)); }
     c->fn = entry;
     c->arg = arg;
     return c;

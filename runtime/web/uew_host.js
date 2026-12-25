@@ -51,6 +51,183 @@ addToLibrary({
         const w = Math.max(1, Math.round(canvas.clientWidth * devicePixelRatio)), h = Math.max(1, Math.round(canvas.clientHeight * devicePixelRatio));
         if (w !== canvas.width || h !== canvas.height) { canvas.width = w; canvas.height = h; q.push([7, w, h, 0, 0]); }
     }).observe(canvas);
+    // ---- touch controls (phones, tablets) ------------------------------------------------------------------------
+    // Modelled on Reflux Player's mobile controls: while walking (3D bar) the left 42% of the screen is a floating stick
+    // (drag = WASD), the rest of the screen turns the view (drag = mouse look), a short tap interacts (left click) and
+    // round buttons in the corners send E (interact) and Esc (menu). Everywhere else a finger works as the mouse.
+    // Shown only on iOS / Android (no overlay on desktop touch-screen laptops, where it would just get in the way).
+    // ?touch=1 forces the controls on (for testing on a desktop), ?touch=0 off; ?touchalpha= / ?touchsize= / ?touchlook=.
+    (() => {
+      if (typeof document === "undefined" || !document.body) return;
+      const qsp = new URLSearchParams(location.search);
+      const mode = qsp.get("touch");
+      const ua = navigator.userAgent || "";
+      const ios = /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+      const android = /Android/i.test(ua);
+      const mobile = ios || android;
+      const on = mode === "1" ? true : mode === "0" ? false : (mode === null || mode === "auto" || mode === "") && mobile;
+      if (!on) return;
+      const alpha = Math.max(.2, Math.min(1, (parseInt(qsp.get("touchalpha"), 10) || 80) / 100));
+      const lookMul = Math.max(.2, Math.min(3, (parseInt(qsp.get("touchlook"), 10) || 100) / 100));
+      const sizeMul = Math.max(.6, Math.min(2, parseFloat(qsp.get("touchsize")) || 1));
+      const touch = Module.uewTouch = { on: true, mobile, walking: false, stick: { x: 0, y: 0 }, fingers: 0 };
+      const dbg = qsp.get("touchdebug") ? (...a) => console.log("[touch] " + a.join(" ")) : () => {};
+      const style = document.createElement("style");
+      style.textContent =
+        "html, body { touch-action: none; overscroll-behavior: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; } " +
+        "#uewT { position: fixed; inset: 0; z-index: 20; pointer-events: none; display: none; opacity: " + alpha + "; } " +
+        "#uewT.on { display: block; } " +
+        "#uewT .ring, #uewT .knob, #uewT .btn { position: absolute; box-sizing: border-box; border-radius: 50%; transform: translate(-50%, -50%); } " +
+        "#uewT .ring { border: 2px solid rgba(255,84,168,.6); background: radial-gradient(closest-side, rgba(255,84,168,.06) 55%, rgba(255,84,168,.20) 100%); box-shadow: 0 0 16px rgba(255,84,168,.25); } " +
+        "#uewT .ring .in { position: absolute; left: 50%; top: 50%; border-radius: 50%; border: 1px solid rgba(255,240,248,.25); transform: translate(-50%, -50%); } " +
+        "#uewT .ring b { position: absolute; color: rgba(255,240,248,.85); font: 700 16px/16px system-ui, sans-serif; transform: translate(-50%, -50%); } " +
+        "#uewT .knob { border: 2px solid rgba(255,240,248,.95); background: radial-gradient(closest-side, rgba(28,8,34,.95) 42%, rgba(255,84,168,.95) 100%); box-shadow: 0 0 14px rgba(255,84,168,.55); color: #fff0f8; font: 700 20px/1 system-ui, sans-serif; display: flex; align-items: center; justify-content: center; } " +
+        "#uewT .btn { border: 3px solid rgba(255,84,168,.95); background: rgba(26,8,31,.5); box-shadow: 0 0 12px rgba(255,84,168,.25); color: #fff0f8; font: 800 20px/1 system-ui, sans-serif; display: flex; align-items: center; justify-content: center; } " +
+        "#uewT .btn.hit { background: rgba(255,84,168,.45); } " +
+        "#uewT .btn.menu { flex-direction: column; } " +
+        "#uewT .btn.menu b { display: block; background: rgba(255,240,248,.95); border-radius: 2px; } " +
+        "#uewRot { position: fixed; inset: 0; z-index: 30; display: none; align-items: center; justify-content: center; background: rgba(0,0,0,.82); color: #fff0f8; font: 600 18px system-ui, sans-serif; text-align: center; padding: 24px; pointer-events: none; }";
+      document.head.appendChild(style);
+      const T = document.createElement("div"); T.id = "uewT";
+      T.innerHTML = `<div class="ring"><div class="in"></div><b style="left:50%;top:6%">+</b><b style="left:94%;top:50%">+</b><b style="left:50%;top:94%">+</b><b style="left:6%;top:50%">+</b></div>` +
+                    `<div class="knob">+</div><div class="btn menu"><b></b><b></b><b></b></div><div class="btn key">E</div>`;
+      document.body.appendChild(T);
+      const ROT = document.createElement("div"); ROT.id = "uewRot"; ROT.textContent = "↻ Xoay ngang màn hình để chơi · Rotate to landscape";
+      document.body.appendChild(ROT);
+      const E = { ring: T.querySelector(".ring"), knob: T.querySelector(".knob"), menu: T.querySelector(".menu"), key: T.querySelector(".key") };
+      const bars = E.menu.querySelectorAll("b");
+      const home = { x: .13, y: .72 }, menuP = { x: .955, y: .10 }, keyP = { x: .88, y: .72 };
+      const F = new Map();            // touch identifier -> {job, from, at, t, moved, acc}; job 1 stick, 2 look, 3 menu, 4 E
+      let walking = false, uiFinger = null, uiAt = null;
+      const VK = { w: 0x57, a: 0x41, s: 0x53, d: 0x44, e: 0x45, esc: 0x1B };
+      const held = {};
+      const geom = () => { const r = canvas.getBoundingClientRect(); return { r, k: Math.max(.2, Math.min(r.width / 1920, r.height / 1080) * sizeMul) }; };
+      const push4 = (x, y, dx, dy) => q.push([4, x | 0, y | 0, dx | 0, dy | 0]);
+      const keyEv = (d, vk) => q.push([d ? 1 : 2, vk, 0, 0, 0]);
+      const press = (vk) => { keyEv(1, vk); setTimeout(() => keyEv(0, vk), 70); };
+      const setKey = (n, v) => { if (!!held[n] === !!v) return; held[n] = v ? 1 : 0; keyEv(v, VK[n]); };
+      const release = () => { setKey("w", 0); setKey("a", 0); setKey("s", 0); setKey("d", 0); };
+      const clickAt = (x, y) => { push4(x, y, 0, 0); q.push([5, 0, 1, 0, 0]); setTimeout(() => q.push([5, 0, 0, 0, 0]), 70); };
+      const toCanvas = (cx, cy) => { const r = canvas.getBoundingClientRect(); return [Math.round((cx - r.left) * canvas.width / (r.width || 1)), Math.round((cy - r.top) * canvas.height / (r.height || 1))]; };
+      const walkNow = () => !!(Module.uewWantLock || Module.uewShowCursor === false);
+      function draw() {
+        const g = geom(); if (!g.r.width) return;
+        const rr = 130 * g.k, kr = 48 * g.k, mr = 46 * g.k;
+        let ox = home.x * g.r.width, oy = home.y * g.r.height, kx = ox, ky = oy;
+        for (const f of F.values()) if (f.job === 1) {
+          ox = f.from.x; oy = f.from.y; let dx = f.at.x - f.from.x, dy = f.at.y - f.from.y; const d = Math.hypot(dx, dy);
+          if (d > rr) { dx *= rr / d; dy *= rr / d; }
+          kx = ox + dx; ky = oy + dy;
+        }
+        const L = g.r.left, Tp = g.r.top;
+        Object.assign(E.ring.style, { left: (L + ox) + "px", top: (Tp + oy) + "px", width: rr * 2 + "px", height: rr * 2 + "px" });
+        Object.assign(E.ring.firstElementChild.style, { width: rr * 1.44 + "px", height: rr * 1.44 + "px" });
+        E.ring.querySelectorAll("b").forEach(b => { b.style.fontSize = Math.max(9, rr * .16) + "px"; });
+        Object.assign(E.knob.style, { left: (L + kx) + "px", top: (Tp + ky) + "px", width: kr * 2 + "px", height: kr * 2 + "px", fontSize: Math.round(kr * .8) + "px" });
+        Object.assign(E.menu.style, { left: (L + menuP.x * g.r.width) + "px", top: (Tp + menuP.y * g.r.height) + "px", width: mr * 2 + "px", height: mr * 2 + "px" });
+        for (const b of bars) Object.assign(b.style, { width: mr * .8 + "px", height: Math.max(2, mr * .1) + "px", margin: mr * .085 + "px 0" });
+        Object.assign(E.key.style, { left: (L + keyP.x * g.r.width) + "px", top: (Tp + keyP.y * g.r.height) + "px", width: mr * 2.1 + "px", height: mr * 2.1 + "px", fontSize: Math.round(mr * .95) + "px" });
+      }
+      function sync(force) {
+        const w = walkNow();
+        if (w !== walking || force) {
+          walking = w; touch.walking = w; dbg("walk", w ? 1 : 0);
+          if (!w) { release(); F.clear(); touch.stick = { x: 0, y: 0 }; E.menu.classList.remove("hit"); E.key.classList.remove("hit"); if (uiFinger !== null) { q.push([5, 0, 0, 0, 0]); uiFinger = null; } uiAt = null; }
+          T.classList.toggle("on", w);
+          if (w) draw();
+        }
+        ROT.style.display = (touch.mobile && innerHeight > innerWidth) ? "flex" : "none";
+      }
+      setInterval(() => sync(false), 80);
+      addEventListener("resize", () => sync(true));
+      function tStart(e) {
+        sync(false);
+        if (walking) {
+          const g = geom(); if (!g.r.width) return;
+          e.preventDefault(); e.stopPropagation();
+          for (const t of e.changedTouches) {
+            const x = t.clientX - g.r.left, y = t.clientY - g.r.top;
+            if (x < 0 || y < 0 || x > g.r.width || y > g.r.height) continue;
+            const has = j => { for (const f of F.values()) if (f.job === j) return true; return false; };
+            const mr = 46 * g.k * 1.4;
+            let job = 0;
+            if (Math.hypot(x - menuP.x * g.r.width, y - menuP.y * g.r.height) < mr) job = 3;
+            else if (Math.hypot(x - keyP.x * g.r.width, y - keyP.y * g.r.height) < mr) job = 4;
+            else if (x < g.r.width * .42 && !has(1)) job = 1;
+            else if (!has(2)) job = 2;
+            if (!job) continue;
+            F.set(t.identifier, { job, from: { x, y }, at: { x, y }, t: performance.now(), moved: false, acc: { x: 0, y: 0 } });
+            dbg("start", t.identifier, "job=" + job, "at=" + Math.round(x) + "," + Math.round(y));
+            if (job === 3) E.menu.classList.add("hit"); else if (job === 4) E.key.classList.add("hit");
+          }
+          touch.fingers = F.size; draw();
+        } else {
+          // menus and dialogues: a finger is the mouse (down at touch, up on release, drags move the pointer)
+          e.preventDefault(); e.stopPropagation();
+          for (const t of e.changedTouches) {
+            if (uiFinger !== null) break;
+            uiFinger = t.identifier; uiAt = toCanvas(t.clientX, t.clientY);
+            q.push([4, uiAt[0], uiAt[1], 0, 0]); q.push([5, 0, 1, 0, 0]);
+          }
+        }
+      }
+      function tMove(e) {
+        if (walking) {
+          if (!F.size) return;
+          const g = geom(); if (!g.r.width) return;
+          let used = false;
+          for (const t of e.changedTouches) {
+            const f = F.get(t.identifier); if (!f) continue;
+            used = true;
+            const x = t.clientX - g.r.left, y = t.clientY - g.r.top;
+            const dx = x - f.at.x, dy = y - f.at.y; f.at.x = x; f.at.y = y;
+            if (Math.hypot(x - f.from.x, y - f.from.y) > 14 * g.k) f.moved = true;
+            if (f.job === 1) {
+              const rr = 130 * g.k || 1; let vx = (x - f.from.x) / rr, vy = (y - f.from.y) / rr; const d = Math.hypot(vx, vy);
+              if (d > 1) { vx /= d; vy /= d; }
+              const dead = d < .15, fwd = dead ? 0 : -vy, side = dead ? 0 : vx;
+              setKey("w", fwd > .35); setKey("s", fwd < -.35); setKey("d", side > .35); setKey("a", side < -.35);
+              touch.stick = { x: dead ? 0 : side, y: fwd };
+              dbg("stick", Math.round(vx * 100) / 100, Math.round(vy * 100) / 100, "w" + (held.w ? 1 : 0), "a" + (held.a ? 1 : 0), "s" + (held.s ? 1 : 0), "d" + (held.d ? 1 : 0));
+            } else if (f.job === 2 && f.moved) {
+              f.acc.x += dx * lookMul; f.acc.y += dy * lookMul;
+              const mx = Math.round(f.acc.x), my = Math.round(f.acc.y);
+              if (mx || my) { const c = toCanvas(t.clientX, t.clientY); push4(c[0], c[1], mx, my); dbg("look", mx, my, "c=" + c[0] + "," + c[1]); f.acc.x -= mx; f.acc.y -= my; }
+            }
+          }
+          if (used) { e.preventDefault(); e.stopPropagation(); }
+          draw();
+        } else if (uiFinger !== null) {
+          e.preventDefault(); e.stopPropagation();
+          for (const t of e.changedTouches) if (t.identifier === uiFinger) { uiAt = toCanvas(t.clientX, t.clientY); push4(uiAt[0], uiAt[1], 0, 0); }
+        }
+      }
+      function tEnd(e) {
+        if (walking) {
+          if (!F.size) { return; }
+          e.preventDefault(); e.stopPropagation();
+          for (const t of e.changedTouches) {
+            const f = F.get(t.identifier); if (!f) continue;
+            F.delete(t.identifier);
+            if (f.job === 1) { release(); touch.stick = { x: 0, y: 0 }; }
+            else if (f.job === 3) { E.menu.classList.remove("hit"); dbg("end menu", f.moved ? "moved" : "tap", Math.round(performance.now() - f.t)); if (!f.moved && performance.now() - f.t < 400) press(VK.esc); }
+            else if (f.job === 4) { E.key.classList.remove("hit"); dbg("end E", f.moved ? "moved" : "tap", Math.round(performance.now() - f.t)); if (!f.moved && performance.now() - f.t < 400) press(VK.e); }
+            else { dbg("end look", f.moved ? "moved" : "tap", Math.round(performance.now() - f.t)); if (!f.moved && performance.now() - f.t < 400) { const c = toCanvas(t.clientX, t.clientY); clickAt(c[0], c[1]); } }
+          }
+          touch.fingers = F.size; draw();
+        } else if (uiFinger !== null) {
+          e.preventDefault(); e.stopPropagation();
+          for (const t of e.changedTouches) if (t.identifier === uiFinger) {
+            const c = toCanvas(t.clientX, t.clientY); if (c[0] !== uiAt[0] || c[1] !== uiAt[1]) { push4(c[0], c[1], 0, 0); }
+            q.push([5, 0, 0, 0, 0]); uiFinger = null;
+          }
+        }
+      }
+      addEventListener("touchstart", tStart, { passive: false, capture: true });
+      addEventListener("touchmove", tMove, { passive: false, capture: true });
+      addEventListener("touchend", tEnd, { passive: false, capture: true });
+      addEventListener("touchcancel", tEnd, { passive: false, capture: true });
+    })();
 },
   host_gamepad__proxy: 'sync',
   host_gamepad__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -281,7 +458,7 @@ addToLibrary({
   host_show_cursor__proxy: 'sync',
   host_show_cursor__deps: ['$UTF8ToString', '$stringToNewUTF8'],
   host_show_cursor__sig: 'vi',
-  host_show_cursor: function (show) { const c = Module.canvas; if (c) c.style.cursor = show ? "default" : "none"; },
+  host_show_cursor: function (show) { Module.uewShowCursor = !!show; const c = Module.canvas; if (c) c.style.cursor = show ? "default" : "none"; },
   host_lock_pointer__proxy: 'sync',
   host_lock_pointer__deps: ['$UTF8ToString', '$stringToNewUTF8'],
   host_lock_pointer__sig: 'vi',

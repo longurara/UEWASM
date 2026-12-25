@@ -401,6 +401,8 @@ fn compile(j: &Value) {
     let growth_cap = std::env::var("UEW_MEM_GROWTH_CAP").unwrap_or_else(|_| "8MB".into());
     link.extend(["-sALLOW_MEMORY_GROWTH=1".into(), format!("-sINITIAL_MEMORY={}", init_mem), format!("-sMAXIMUM_MEMORY={}", if mem64 { "16GB" } else { "4GB" }),
                  format!("-sMEMORY_GROWTH_GEOMETRIC_CAP={}", growth_cap)]);
+    /* ?bigalloc=1: the runtime's own large C-heap allocations are logged through wrappers around malloc/calloc/realloc */
+    link.extend(["-Wl,--wrap=malloc".into(), "-Wl,--wrap=calloc".into(), "-Wl,--wrap=realloc".into()]);
     if mem64 {
         link.push("-sMEMORY64=1".into());
     }

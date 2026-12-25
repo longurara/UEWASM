@@ -1507,6 +1507,17 @@ static const ModuleInfo* main_exe;
 #if defined(UEW_THREADS) && defined(UEW_WEBGPU)
 void* gpu_wgpu_backend(void);
 #endif
+static void memboot_log(const char* tag)
+{
+#ifdef __EMSCRIPTEN__
+    static int on = -1;
+    if (on < 0) on = host_query_flag("memboot");
+    if (on) host_log("[memboot] %s: wasm %llu MB", tag, (unsigned long long)(((uint64_t)__builtin_wasm_memory_size(0) << 16) >> 20));
+#else
+    (void)tag;
+#endif
+}
+
 static int guest_main(void* arg);
 int rt_main(int argc, char** argv, const char* image_path)
 {
@@ -1519,6 +1530,7 @@ int rt_main(int argc, char** argv, const char* image_path)
     /* fresh wasm memory is already zero; calloc would memset (and commit) all of it */
     MEM = (uint8_t*)malloc((size_t)MEM_SIZE);
     g_wasm_post_mem = (uint64_t)__builtin_wasm_memory_size(0) << 16;
+    memboot_log("post-MEM malloc");
 #else
     MEM = (uint8_t*)calloc(1, (size_t)MEM_SIZE);
 #endif
@@ -1554,17 +1566,20 @@ int rt_main(int argc, char** argv, const char* image_path)
        The TEB after it (its TLS blocks are copied from the image) */
     sched_init(c);
     if (!load_image(image_path)) return 1;
+    memboot_log("after load_image");
     g_teb = rt_make_teb(stack, stack_size, c->tid);
     c->gsbase = g_teb;
     hle_init(argc, argv);
     hle_vpx_init();
     uew_game_hooks();
+    memboot_log("after hle_init");
     R(4) = (stack + stack_size - 64) & ~15ull;
     main_exe = exe;
 #if defined(UEW_THREADS) && defined(UEW_WEBGPU)
     /* the GPU device belongs to the page's thread: make it here, before the game's main thread moves to another core */
     gpu_wgpu_backend();
 #endif
+    memboot_log("after gpu init");
     exit_code = sched_run_main(guest_main, c);
     host_flush();
     return exit_code;
