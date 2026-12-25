@@ -441,7 +441,9 @@
     // register pending promises up front so game reads / boot prefetch wait for them instead of downloading again
     for (const job of jobs) {
       const raw = new Promise((res, rej) => {
+        job.fail = rej;
         job.start = () => {
+          job.started = true;
           (async () => {
             let lastErr = null;
             for (let attempt = 0; attempt < 4; attempt++) {
@@ -455,7 +457,7 @@
                 res(buf); return;
               } catch (e) { lastErr = e; }
             }
-            rej(lastErr || new Error("download failed"));
+            job.fail(lastErr || new Error("download failed"));
           })();
         };
       });
@@ -487,7 +489,11 @@
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
-    if (failed) throw failed;
+    if (failed) {
+      // jobs a worker never picked up must not leave their pending blocks waiting forever
+      for (const job of jobs) if (!job.started) job.fail(failed);
+      throw failed;
+    }
     await pcFlush();
     F.fullDone = F.totalBytes;
     F.updateFullBtn();
