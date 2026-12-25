@@ -627,6 +627,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     });
     const id = g.add(m);
     if (g.capFrame) g.capShaders[id] = code;
+    if (window.uewKeepShaders) { if (!g.keptShaders) g.keptShaders = {}; g.keptShaders[id] = code; }
     if (g.prof) g.prof.shaders.set(id, code);
     return id;
   },
