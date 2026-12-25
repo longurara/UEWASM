@@ -109,6 +109,7 @@ void host_rumble(int index, int lo, int hi);
 /* audio out: interleaved stereo float frames at the rate given to open */
 int host_audio_open(int rate);
 int host_audio_queued(void);
+int host_audio_extra(void);
 void host_audio_write(const float* frames, int count);
 /* the microphone (DirectSound capture), only with ?mic=1: open at a sample rate (1 asked for, 0 unavailable), then
    read up to max mono frames that have arrived (the page asks the browser for the microphone the first time) */

@@ -43,7 +43,7 @@ static ComKind K_Query = { "ID3D11Query", 10, {0} };
 #define PAY(o) ((o) + COM_HDR)
 
 /* ---- device children ---- */
-static void child_get_device(CPU* c) { ST32(g_device + 8, LD32(g_device + 8) + 1); ST64(A2, g_device); RET(0); }
+static void child_get_device(CPU* c) { ST32(g_device + 8, com_ref_inc(g_device)); ST64(A2, g_device); RET(0); }
 static void priv_get(CPU* c) { if (A3) ST32(A3, 0); RET(0x887A0002); }
 static void priv_set(CPU* c) { RET(0); }
 static void child_common(ComKind* k)
@@ -131,7 +131,7 @@ static void tex_get_desc(CPU* c)
     memcpy(G2H(A2), G2H(PAY(THIS)), r->type == RES_TEX1D ? 32 : r->type == RES_TEX3D ? 36 : 44);
     RET(0);
 }
-static void view_get_resource(CPU* c) { uint64_t r = LD64(PAY(THIS)); if (r) ST32(r + 8, LD32(r + 8) + 1); ST64(A2, r); RET(0); }
+static void view_get_resource(CPU* c) { uint64_t r = LD64(PAY(THIS)); if (r) ST32(r + 8, com_ref_inc(r)); ST64(A2, r); RET(0); }
 static void view_get_desc(CPU* c) { memcpy(G2H(A2), G2H(PAY(THIS) + 8), 40); RET(0); }
 static void state_get_desc(CPU* c) { GpuState* s = com_host(THIS); memcpy(G2H(A2), s->desc, s->kind == 3 ? 52 : s->kind == 2 ? 52 : s->kind == 1 ? 264 : 40); RET(0); }
 
@@ -216,7 +216,7 @@ static void make_view(CPU* c, int kind, uint64_t out)
     uint64_t o = com_new(&K_View, v, 56);
     ST64(PAY(o), res);
     /* a view keeps its resource alive, as in D3D */
-    if (res) ST32(res + 8, LD32(res + 8) + 1);
+    if (res) ST32(res + 8, com_ref_inc(res));
     if (desc) memcpy(G2H(PAY(o) + 8), G2H(desc), 40);
     ST64(out, o);
     RET(0);
@@ -346,7 +346,7 @@ static void make_state(CPU* c, int kind, uint32_t size)
     StateEnt** slot = &state_tab[h & 511];
     for (StateEnt* e = *slot; e; e = e->next)
         if (e->h == h && e->s->kind == kind && e->size == size && !memcmp(e->s->desc, d, size)) {
-            if (A3) { ST32(e->obj + 8, LD32(e->obj + 8) + 1); ST64(A3, e->obj); }
+            if (A3) { ST32(e->obj + 8, com_ref_inc(e->obj)); ST64(A3, e->obj); }
             RET(A3 ? 0 : 1);
             return;
         }
@@ -404,7 +404,7 @@ static void dev_check_feature(CPU* c)
 static void dev_feature_level(CPU* c) { RET(0xB000); }
 static void dev_flags(CPU* c) { RET(0); }
 static void dev_removed(CPU* c) { RET(0); }
-static void dev_get_context(CPU* c) { ST32(g_context + 8, LD32(g_context + 8) + 1); ST64(A2, g_context); RET(0); }
+static void dev_get_context(CPU* c) { ST32(g_context + 8, com_ref_inc(g_context)); ST64(A2, g_context); RET(0); }
 static void dev_exc(CPU* c) { RET(0); }
 static void dev_qi(CPU* c)
 {
@@ -567,11 +567,23 @@ static void ctx_end(CPU* c)
     if (q && LD32(PAY(q)) == 2 && gpu && gpu->timestamp) ST32(PAY(q) + 4, gpu->timestamp());
     RET(0);
 }
+static uint32_t gd_calls, gd_nr, gd_sleeps, gd_waits; static uint64_t gd_sleep_ns, gd_wait_ns;
+void d3d11_getdata_stats(uint32_t* o)
+{
+    o[0] = gd_calls; o[1] = gd_nr; o[2] = gd_waits; o[3] = (uint32_t)(gd_wait_ns / 1000000);
+    gd_calls = gd_nr = gd_sleeps = gd_waits = 0; gd_sleep_ns = gd_wait_ns = 0;
+}
+/* a timestamp query that isn't finished: block this thread until the browser reports the GPU reached it (uewWake
+   ends the wait at once) or a short deadline passes */
+static uint64_t gd_wait_ticket;
+static int gd_wait_ready(GThread* t) { (void)t; uint64_t ns; return gpu && gpu->timestamp_get && gpu->timestamp_get((int)gd_wait_ticket, &ns); }
+INIT_FN(gd_wait_names) { sched_name_check(gd_wait_ready, "GPU timestamp", NULL); }
 static void ctx_get_data(CPU* c)
 {
     uint64_t q = A2, data = A3, size = A4;
     uint32_t type = (uint32_t)LD32(PAY(q));
     if (data && size) {
+        gd_calls++;
         memset(G2H(data), 0, (size_t)size);
         if (type == 0 && size >= 4) ST32(data, 1);
         else if (type == 2 && size >= 8) {
@@ -582,11 +594,20 @@ static void ctx_get_data(CPU* c)
                 /* not finished yet: S_FALSE, as D3D answers. A caller polling the same query in a loop is waiting for it:
                    then give the browser time to report the GPU's progress. One that asks each new query once (UE5's
                    clock calibration, which gives up after ten) gets the CPU clock instead, as a finished query would. */
+                gd_nr++;
                 polls = ticket == last ? polls + 1 : 0;
                 if (ticket != last) fresh++;
                 last = ticket;
                 if (fresh < 3) {
-                    if (polls > 2) sched_sleep(c, 1);
+                    /* a caller polling the same query in a loop is waiting for the GPU: sleep 1 ms, but wake at once
+                       if the browser reports the timestamp (uewWake) */
+                    if (polls > 2) {
+                        gd_wait_ticket = ticket;
+                        uint64_t w0 = host_ticks_ns();
+                        sched_block_ext(sched_current_cpu(), gd_wait_ready, w0 + 1000000ull);
+                        gd_wait_ns += host_ticks_ns() - w0; gd_waits++;
+                        if (gpu->timestamp_get(ticket, &ns)) { fresh = 0; ST64(data, ns ? ns : host_ticks_ns()); RET(0); return; }
+                    }
                     RET(1);
                     return;
                 }
@@ -633,7 +654,7 @@ static void ctx_om_targets_uav(CPU* c)
     }
     RET(0);
 }
-static uint64_t addref_obj(uint64_t o) { if (o) ST32(o + 8, LD32(o + 8) + 1); return o; }
+static uint64_t addref_obj(uint64_t o) { if (o) ST32(o + 8, com_ref_inc(o)); return o; }
 static void get_targets(CPU* c)
 {
     uint32_t n = (uint32_t)A2;
@@ -722,9 +743,9 @@ static void ctx_clear_state(CPU* c) { memset(&ctx, 0, sizeof ctx); memset(om_rtv
 static void ctx_get_type(CPU* c) { RET(0); }
 
 /* ---- DXGI ---- */
-static void dxgi_get_parent(CPU* c) { ST32(g_factory + 8, LD32(g_factory + 8) + 1); ST64(A3, g_factory); RET(0); }
-static void dxgidev_get_adapter(CPU* c) { ST32(g_adapter + 8, LD32(g_adapter + 8) + 1); ST64(A2, g_adapter); RET(0); }
-static void factory_enum_adapters(CPU* c) { if (A2) { ST64(A3, 0); RET(0x887A0002); return; } ST32(g_adapter + 8, LD32(g_adapter + 8) + 1); ST64(A3, g_adapter); RET(0); }
+static void dxgi_get_parent(CPU* c) { ST32(g_factory + 8, com_ref_inc(g_factory)); ST64(A3, g_factory); RET(0); }
+static void dxgidev_get_adapter(CPU* c) { ST32(g_adapter + 8, com_ref_inc(g_adapter)); ST64(A2, g_adapter); RET(0); }
+static void factory_enum_adapters(CPU* c) { if (A2) { ST64(A3, 0); RET(0x887A0002); return; } ST32(g_adapter + 8, com_ref_inc(g_adapter)); ST64(A3, g_adapter); RET(0); }
 static void factory_window_assoc(CPU* c) { RET(0); }
 static void factory_get_window_assoc(CPU* c) { ST64(A2, 0); RET(0); }
 static void factory_is_current(CPU* c) { RET(1); }
@@ -744,7 +765,7 @@ static void factory_create_swapchain(CPU* c)
     ST64(A4, g_swapchain);
     RET(0);
 }
-static void adapter_enum_outputs(CPU* c) { if (A2) { ST64(A3, 0); RET(0x887A0002); return; } ST32(g_output + 8, LD32(g_output + 8) + 1); ST64(A3, g_output); RET(0); }
+static void adapter_enum_outputs(CPU* c) { if (A2) { ST64(A3, 0); RET(0x887A0002); return; } ST32(g_output + 8, com_ref_inc(g_output)); ST64(A3, g_output); RET(0); }
 static void adapter_desc(CPU* c, int v1)
 {
     uint64_t d = A2;
@@ -838,7 +859,7 @@ static void reap(void)
     size_t keep = 0, freed = 0;
     for (size_t i = 0; i < ndoomed; i++) {
         uint64_t o = doomed[i];
-        if (LD32(o + 8)) continue;                         /* referenced again */
+        if (com_ref_get(o)) continue;                         /* referenced again */
         ComKind* k = com_kind(o);
         if (k == &K_View) {
             GpuView* v = com_host(o);
@@ -847,7 +868,7 @@ static void reap(void)
             if (v) { if (gpu->view_destroy) gpu->view_destroy(v); free(v); }
             com_free(o);
             freed++;
-            if (res && LD32(res + 8)) { uint32_t n = LD32(res + 8) - 1; ST32(res + 8, n); if (!n) doom(res); }
+            if (res && com_ref_get(res)) { uint32_t n = com_ref_dec(res); if (!n) doom(res); }
         } else {
             GpuRes* r = com_host(o);
             if (r && res_bound(r)) { doomed[keep++] = o; continue; }
@@ -875,7 +896,7 @@ static void sc_present(CPU* c)
     sched_wait_frame(c);
     RET(0);
 }
-static void sc_get_buffer(CPU* c) { ST32(g_backbuffer + 8, LD32(g_backbuffer + 8) + 1); ST64(A4, g_backbuffer); RET(0); }
+static void sc_get_buffer(CPU* c) { ST32(g_backbuffer + 8, com_ref_inc(g_backbuffer)); ST64(A4, g_backbuffer); RET(0); }
 /* fullscreen state: the page decides how big the picture is, but the state the game set has to read back as set.
    Unreal Engine 3 compares GetFullscreenState with the mode it asked for every frame; a fullscreen game that reads
    "windowed" thinks it was alt-tabbed out, minimizes its window and stops presenting (Rocket League stayed black) */
@@ -884,7 +905,7 @@ static void sc_get_fullscreen(CPU* c)
 {
     if (A2) ST32(A2, sc_fs);
     if (A3) {
-        if (sc_fs) { ST32(g_output + 8, LD32(g_output + 8) + 1); ST64(A3, g_output); }
+        if (sc_fs) { ST32(g_output + 8, com_ref_inc(g_output)); ST64(A3, g_output); }
         else ST64(A3, 0);
     }
     RET(0);
@@ -901,7 +922,7 @@ static void sc_resize(CPU* c)
     if (gpu->resize) gpu->resize(w, h);
     RET(0);
 }
-static void sc_get_output(CPU* c) { ST32(g_output + 8, LD32(g_output + 8) + 1); ST64(A2, g_output); RET(0); }
+static void sc_get_output(CPU* c) { ST32(g_output + 8, com_ref_inc(g_output)); ST64(A2, g_output); RET(0); }
 static void sc_stats(CPU* c) { memset(G2H(A2), 0, 32); RET(0); }
 static void sc_get_device(CPU* c) { ST64(A3, g_device); RET(0); }
 

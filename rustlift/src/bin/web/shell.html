@@ -119,6 +119,8 @@
 <script>
   const status = document.getElementById("status");
   const parts = __PARTS__;
+  // per-port default query switches (the URL still overrides them, including ?name=0 to turn one off)
+  window.uewDefaults = __DEFAULTS__;
   var Module = {
     canvas: document.getElementById("canvas"),
     arguments: __ARGS__.concat(window.uewResArgs || [], new URLSearchParams(location.search).getAll("arg")),

@@ -82,6 +82,13 @@ void uewg_gen_mips(int tex);
 int uewg_readback_start(int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows);
 int uewg_readback_done(int n);
 int uewg_pipe_ready(int id);
+/* ?deferpipes=1: command stream recorded while new pipelines compile (uew_webgpu.js) */
+int uewg_defer_on(void);
+int uewg_defer_active(void);
+int uewg_defer_pending(void);
+void uewg_defer_replay(void);
+void uewg_set_defer_scratch(int32_t* p, int n);
+static int32_t dp_scratch[2048];
 int uewg_readback_latest(int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows);
 void uewg_readback_finish(int n);
 #include "sched.h"
@@ -89,13 +96,31 @@ static int rb_done(GThread* t) { return uewg_readback_done((int)t->block_a); }
 INIT_FN(rb_names) { sched_name_check(rb_done, "GPU readback", NULL); }
 static int pipe_ready(GThread* t) { return uewg_pipe_ready((int)t->block_a); }
 /* a pipeline still compiling in the browser: only this thread waits for it, and no draw is dropped */
+static uint64_t sh_wait_ns, sh_wait_max_ns; static uint32_t sh_wait_n;
 static void wait_pipe(int id)
 {
     if (!id || uewg_pipe_ready(id)) return;
+    uint64_t t0 = host_ticks_ns();
     sched_current()->block_a = (uint64_t)id;
     sched_block_ext(sched_current_cpu(), pipe_ready, ~0ull);
+    uint64_t dt = host_ticks_ns() - t0;
+    sh_wait_ns += dt; sh_wait_n++;
+    if (dt > sh_wait_max_ns) sh_wait_max_ns = dt;
+    if (dt > 100000000ull) host_log("[shadertime] draw waited %.0f ms for pipeline %d", dt / 1e6, id);
 }
 INIT_FN(pipe_names) { sched_name_check(pipe_ready, "shader compile", NULL); }
+static int defer_ready(GThread* t) { (void)t; return !uewg_defer_pending(); }
+INIT_FN(defer_names) { sched_name_check(defer_ready, "pipeline compile (frame)", NULL); }
+/* the frame was recorded while its new pipelines compiled: wait for them, then replay the recorded commands */
+static void defer_settle(void)
+{
+    if (!uewg_defer_active()) return;
+    if (uewg_defer_pending()) {
+        sched_current()->block_a = 0;
+        sched_block_ext(sched_current_cpu(), defer_ready, ~0ull);
+    }
+    uewg_defer_replay();
+}
 /* waits for the GPU copy on this thread only */
 static void uewg_readback(int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows)
 {
@@ -391,6 +416,7 @@ void uewg_buffer_copy(int src, int src_off, int dst, int dst_off, int size);
 /* uploads what is new in the ring and submits the pending work */
 static void ring_submit(void)
 {
+    defer_settle();
     uewg_submit((int)ring_used);
     g_submits++;
     PASS_BREAK();
@@ -398,6 +424,7 @@ static void ring_submit(void)
 /* the ring is full: submit, then start over from the front */
 static void ring_flush(void)
 {
+    defer_settle();
     uewg_flush((int)ring_used);
     g_submits++;
     ring_used = 0;
@@ -996,6 +1023,7 @@ static uint64_t sig_hash(const DxSig* s)
 /* typed buffer SRV formats for the next variant() call (read in place by the shader), see buf_fmts */
 static const uint8_t* cur_bfmt;
 
+static uint64_t sh_tr_ns, sh_cr_ns, sh_tr_max_ns, sh_cr_max_ns; static uint32_t sh_made_n;
 /* interp: for a vertex shader, the output interpolation its pixel shader asked for */
 static Variant* variant_ex(GpuShader* s, const uint32_t depth[8], const DxSig* vs_out, const char* const* uav_fmt, const char* interp, int use_interp)
 {
@@ -1019,6 +1047,7 @@ static Variant* variant_ex(GpuShader* s, const uint32_t depth[8], const DxSig* v
     DxWgslOpts o = { 0 };
     { static int ms; if (!ms) ms = uewg_max_storage(); o.max_storage = ms; }
     { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
+    { static int fast = -1; if (fast < 0) fast = host_query_flag("fastwgsl"); o.fast = fast; }
     o.vs_out = vs_out;
     o.out_interp = interp;
     o.use_interp = use_interp;
@@ -1026,13 +1055,23 @@ static Variant* variant_ex(GpuShader* s, const uint32_t depth[8], const DxSig* v
     memcpy(o.float_srv, depth + 4, 16);
     if (uav_fmt) memcpy(o.uav_format, uav_fmt, sizeof o.uav_format);
     o.srv_buf_fmt = bf;
-    if (!dxbc_to_wgsl_ex(s->code, s->size, &o, &v->w) || !v->w.wgsl) {
+    uint64_t t_tr = host_ticks_ns();
+    int tr_ok = dxbc_to_wgsl_ex(s->code, s->size, &o, &v->w) && v->w.wgsl;
+    uint64_t tr_ns = host_ticks_ns() - t_tr;
+    if (!tr_ok) {
         static int skipped;
         if (skipped++ < 40) host_log("[webgpu] shader skipped: %s", v->w.error);
         v->failed = 1;
         return NULL;
     }
+    uint64_t t_cr = host_ticks_ns();
     v->module = uewg_shader_create(v->w.wgsl);
+    uint64_t cr_ns = host_ticks_ns() - t_cr;
+    sh_tr_ns += tr_ns; sh_cr_ns += cr_ns; sh_made_n++;
+    if (tr_ns > sh_tr_max_ns) sh_tr_max_ns = tr_ns;
+    if (cr_ns > sh_cr_max_ns) sh_cr_max_ns = cr_ns;
+    if (tr_ns + cr_ns > 50000000ull)
+        host_log("[shadertime] new shader: dxbc->wgsl %.0f ms (%u chars), createShaderModule %.0f ms", tr_ns / 1e6, (unsigned)strlen(v->w.wgsl), cr_ns / 1e6);
     free(v->w.wgsl);
     v->w.wgsl = NULL;
     return v;
@@ -2155,6 +2194,7 @@ static Variant* lib_variant(GpuShader* s, const uint32_t depth[8], const char* p
     w->vars = v;
     DxWgslOpts o = { 0 };
     { static int ftz = -1; if (ftz < 0) ftz = host_query_flag("ftz"); o.flush_denorm = ftz; }
+    { static int fast = -1; if (fast < 0) fast = host_query_flag("fastwgsl"); o.fast = fast; }
     memcpy(o.depth_srv, depth, 16);
     memcpy(o.float_srv, depth + 4, 16);
     o.lib = 1;
@@ -2643,13 +2683,19 @@ typedef struct DrawKey {
 } DrawKey;
 typedef struct Dmemo { int valid; uint64_t h; DrawKey dk; Variant *vs, *ps; Program* p; int pipe; } Dmemo;
 static Dmemo dmemot[64];
+/* ?rhitime=1: per-draw CPU breakdown (C pre-work, bind groups, vertex/state packing, JS WebGPU call) */
+static uint64_t rt_pre, rt_groups, rt_vb, rt_js;
+static uint32_t rt_n;
+static int rt_on = -1;
 static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex, uint32_t instances, uint32_t first_instance, int indexed)
 {
+    if (rt_on < 0) rt_on = host_query_flag("rhitime");
+    uint64_t rt0 = rt_on ? host_ticks_ns() : 0;
     if (!g_ok || !c->sh[SH_VS] || c->sh[SH_HS] || c->sh[SH_DS] || !count || !instances) DROP(0);
     int indirect = count == ~0u && c->indirect;
     WTex* it = indirect ? T(c->indirect) : NULL;
     if (indirect && (!it || !it->id || c->sh[SH_GS])) DROP(0);
-    if (c->sh[SH_GS]) { st_gs++; gs_draw(c, count, first, base_vertex, instances, first_instance, indexed); return; }
+    if (c->sh[SH_GS]) { defer_settle(); st_gs++; gs_draw(c, count, first, base_vertex, instances, first_instance, indexed); return; }
     if (c->topology > 5) DROP(1);
     uint32_t dm[8] = { 0 }, vdm[8];
     depth_mask(c, SH_VS, vdm);
@@ -2707,12 +2753,14 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
         k.strip32 = c->ib_format == 42;
         pipe = render_pipeline(c, p, &k);
         if (!pipe) DROP(4);
-        wait_pipe(pipe);
+        if (!uewg_defer_on()) wait_pipe(pipe);   /* deferred: uewg_draw records the draw while the pipeline compiles */
         de->valid = 1; de->h = dkh; de->dk = dk; de->vs = vs; de->ps = ps; de->p = p; de->pipe = pipe;
     }
+    uint64_t rt1 = rt_on ? host_ticks_ns() : 0;
     int n = 0;
     pk[n++] = pipe;
     n = put_groups(c, p, vs, ps, n);
+    uint64_t rt2 = rt_on ? host_ticks_ns() : 0;
     int nvb = 0, at = n++;
     uint32_t want_vb = 0, inst_step[16] = { 0 };
     if (c->layout) for (uint32_t e = 0; e < c->layout->count; e++) if (c->layout->el[e].slot < 16) {
@@ -2760,7 +2808,12 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
         if (ro >= 0) { pk[n++] = -3; pk[n++] = c->ib_format == 42; pk[n++] = (int32_t)ro; }
         else { t->used = g_serial; pk[n++] = t->id; pk[n++] = c->ib_format == 42; pk[n++] = (int32_t)c->ib_offset; }
     }
+    uint64_t rt3 = rt_on ? host_ticks_ns() : 0;
     uewg_draw(pk);
+    if (rt_on) {
+        uint64_t rt4 = host_ticks_ns();
+        rt_pre += rt1 - rt0; rt_groups += rt2 - rt1; rt_vb += rt3 - rt2; rt_js += rt4 - rt3; rt_n++;
+    }
     drawn++;
 }
 
@@ -2809,7 +2862,7 @@ static void dispatch(GpuCtx* c, uint32_t x, uint32_t y, uint32_t z)
         e->k = k; e->h = h; e->id = pipe; e->next = *slot; *slot = e;
     }
     if (!pipe) return;
-    wait_pipe(pipe);
+    if (!uewg_defer_on()) wait_pipe(pipe);
     int n = 0;
     pk[n++] = pipe;
     int nd;
@@ -2894,6 +2947,7 @@ static void readback(GpuRes* r, uint32_t sub)
 
 static void present(GpuRes* bb, uint32_t w, uint32_t h)
 {
+    defer_settle();
     (void)w; (void)h;
     if (!g_ok) return;
     /* the first displayed frame: uewasm-cli test reads this line for load time (the log adds the timestamp) */
@@ -2973,6 +3027,30 @@ static void present(GpuRes* bb, uint32_t w, uint32_t h)
         st_bg_rc = st_ring_bytes = st_cb_hit = st_cb_same = st_cb_dedup = st_cb_miss = st_gs = st_static = st_bg_memo = st_bg_hash = st_bg_new = 0;
         memset(drops, 0, sizeof drops);
         drawn = 0;
+        if (rt_on && rt_n) {
+            double f = 600.0 * 1e6;
+            host_log("[rhitime] per frame: %u draws; pre %.2f ms, groups %.2f ms, vb %.2f ms, js %.2f ms (draw total %.2f ms)",
+                     rt_n / 600, rt_pre / f, rt_groups / f, rt_vb / f, rt_js / f, (rt_pre + rt_groups + rt_vb + rt_js) / f);
+        }
+        {
+            /* ?dynprof=1: COM method time (rt.c) */
+            extern void rt_dyn_prof(int), rt_dyn_report(double);
+            static int dp = -1;
+            if (dp < 0) { dp = host_query_flag("dynprof"); if (dp) rt_dyn_prof(1); }
+            if (dp) rt_dyn_report(600.0);
+        }
+        {   /* ?getdatastats=1: timestamp query polling on the RHI thread */
+            extern void d3d11_getdata_stats(uint32_t*); uint32_t gd[4]; d3d11_getdata_stats(gd);
+            static int gdf = -1;
+            if (gdf < 0) gdf = host_query_flag("getdatastats");
+            if (gdf && gd[0]) host_log("[getdata] per frame: %u calls, %u not ready, %u waits (%u ms)", gd[0] / 600, gd[1] / 600, gd[2] / 600, gd[3] / 600);
+        }
+        rt_pre = rt_groups = rt_vb = rt_js = 0; rt_n = 0;
+        if (sh_made_n || sh_wait_n) {
+            host_log("[shadertime] over 600 frames: %u new shaders: dxbc->wgsl %.1f ms (max %.0f), createShaderModule %.1f ms (max %.0f); %u pipeline waits %.1f ms (max %.0f)",
+                     sh_made_n, sh_tr_ns / 1e6, sh_tr_max_ns / 1e6, sh_cr_ns / 1e6, sh_cr_max_ns / 1e6, sh_wait_n, sh_wait_ns / 1e6, sh_wait_max_ns / 1e6);
+        }
+        sh_tr_ns = sh_cr_ns = sh_tr_max_ns = sh_cr_max_ns = sh_wait_ns = sh_wait_max_ns = 0; sh_made_n = sh_wait_n = 0;
     }
     uewg_present(view, (int)ring_used);
     g_submits++;
@@ -3124,6 +3202,7 @@ GpuBackend* gpu_wgpu_backend(void)
         { int q = host_query_int("ringmb"); if (q >= 4 && q <= 256) ring_size = (uint32_t)q << 20; }   /* ?ringmb=N: A/B the upload ring */
         ring = malloc(ring_size);
         uewg_ring_used_at(&ring_used);
+        uewg_set_defer_scratch(dp_scratch, (int)(sizeof dp_scratch / sizeof *dp_scratch));
         int r = ring ? uewg_init(w, h, ring, (int)ring_size) : 0;
         g_ok = r & 1;
         g_d32s8 = (r & 2) != 0;

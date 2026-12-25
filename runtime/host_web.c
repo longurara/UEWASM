@@ -12,6 +12,8 @@ int host_gamepad(int index, uint16_t* buttons, uint8_t* triggers, int16_t* stick
 int js_audio_open(int rate);
 
 int js_audio_queued(void);
+int js_audio_extra(void);
+int host_audio_extra(void) { return js_audio_extra(); }
 
 void js_audio_restart(void);
 void js_audio_write(const float* frames, int count);

@@ -424,7 +424,10 @@ static const FnEntry* find_fn(uint64_t t)
 #define DYN_BASE 0x40000ull
 #define DYN_MAX 16384
 static Thunk dyn[DYN_MAX];
+static uint8_t dyn_fast[DYN_MAX];
 static size_t ndyn;
+/* IUnknown AddRef/Release/QueryInterface (atomic in com.c): run without the global lock */
+void rt_dyn_fast(uint64_t t) { if (t >= DYN_BASE && t < DYN_BASE + 8ull * ndyn) dyn_fast[(t - DYN_BASE) / 8] = 1; }
 #ifdef UEW_THREADS
 _Thread_local int rt_hle_budget = 1024;
 #else
@@ -471,7 +474,51 @@ uint64_t rt_dyn_thunk_n(GuestFn fn, const char* name, int nargs)
     return DYN_BASE + 8ull * ndyn++;
 }
 
+static char dyn_names[2048][64]; static int ndyn_names;
+uint64_t rt_dyn_thunk_slot(GuestFn fn, const char* kind, int slot, int nargs)
+{
+    /* a per-slot name, so ?dynprof=1 shows which COM method spends the time (rt_dyn_thunk_n dedups by fn) */
+    if (fn) {
+        int pops = nargs < 0 ? POPS_SITE : 4 * nargs;
+        for (size_t i = 0; i < ndyn; i++) if (dyn[i].fn == fn && dyn_pops[i] == pops) return DYN_BASE + 8ull * i;
+        if (ndyn_names < 2048) {
+            snprintf(dyn_names[ndyn_names], 64, "%s#%d", kind, slot);
+            ndyn_names++;
+            return rt_dyn_thunk_n(fn, dyn_names[ndyn_names - 1], nargs);
+        }
+    }
+    return rt_dyn_thunk_n(fn, kind, nargs);
+}
 uint64_t rt_dyn_thunk(GuestFn fn, const char* name) { return rt_dyn_thunk_n(fn, name, 0); }
+
+#ifdef UEW_THREADS
+/* ?dynprof=1: time and count of every dynamic (COM) method, printed with the other per-frame stats */
+static int dyn_prof_on;
+static uint64_t* dyn_ns; static uint32_t* dyn_cnt;
+void rt_dyn_prof(int on)
+{
+    if (on && !dyn_ns) { dyn_ns = calloc(DYN_MAX, sizeof *dyn_ns); dyn_cnt = calloc(DYN_MAX, sizeof *dyn_cnt); }
+    dyn_prof_on = on;
+}
+void rt_dyn_report(double frames)
+{
+    if (!dyn_prof_on || !dyn_ns) return;
+    char line[800]; int n = snprintf(line, sizeof line, "[dynprof] per frame:");
+    for (int r = 0; r < 10; r++) {
+        size_t best = 0;
+        for (size_t k = 1; k < ndyn; k++) if (dyn_ns[k] > dyn_ns[best]) best = k;
+        if (!dyn_ns[best] || dyn_ns[best] / frames < 50000) break;
+        n += snprintf(line + n, sizeof line - n, " %s %.2f ms x%.0f,", dyn[best].name, dyn_ns[best] / frames / 1e6, dyn_cnt[best] / frames);
+        dyn_ns[best] = 0;
+        if (n >= (int)sizeof line - 70) break;
+    }
+    host_log("%s", line);
+    memset(dyn_ns, 0, DYN_MAX * sizeof *dyn_ns); memset(dyn_cnt, 0, DYN_MAX * sizeof *dyn_cnt);
+}
+#else
+void rt_dyn_prof(int on) { (void)on; }
+void rt_dyn_report(double frames) { (void)frames; }
+#endif
 
 /* a 32-bit guest calling the runtime: the stack arguments are laid out as a Win64 frame (rcx, rdx, r8, r9, then the
    stack slots) so every HLE function serves both; small negative values (handles like -1) widen with their sign */
@@ -725,14 +772,25 @@ void rt_call(CPU* c, uint64_t t)
     STACK_CHECK(c, t);
     if (t >= DYN_BASE && t < DYN_BASE + 8ull * ndyn) {
         size_t k = (t - DYN_BASE) / 8;
+#ifdef UEW_THREADS
+        if (dyn_fast[k] && !RT_G32) {
+            /* refcount calls: thousands a frame, atomic, no global lock (only a free on the last Release takes it) */
+            dyn[k].fn(c);
+            R(4) += 8;
+            if (--rt_hle_budget < 0) { rt_lock(); rt_hle_tick(c); rt_unlock(); }
+            return;
+        }
+#endif
         rt_lock();
         if (trace_on < 0) trace_on = getenv("UEW_TRACE") != NULL || host_query_flag("tracering");
+        uint64_t dp0 = dyn_prof_on ? host_ticks_ns() : 0;
         if (RT_G32 && trace_on) trace_call32(c, dyn[k].name);
         if (RT_G32) rt_hle32(c, &dyn[k], dyn_pops[k] == POPS_SITE ? site_pops((uint32_t)LD32(R(4))) : dyn_pops[k]);
         else {
             dyn[k].fn(c);
             R(4) += 8;
         }
+        if (dp0) { dyn_ns[k] += host_ticks_ns() - dp0; dyn_cnt[k]++; }
         if (--rt_hle_budget < 0) rt_hle_tick(c);
         rt_unlock();
         return;

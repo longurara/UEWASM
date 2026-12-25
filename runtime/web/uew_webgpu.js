@@ -101,7 +101,9 @@ const UEWG = {
         const br = enc.beginRenderPass.bind(enc), bc = enc.beginComputePass.bind(enc);
         const stamp = (kind, d) => {
           if (P.n >= N) { P.cur = null; return d; }
-          P.cur = { kind, pipes: new Map(), draws: 0 };
+          const ca = d && d.colorAttachments && d.colorAttachments[0];
+          const tx = ca && ca.view && ca.view.__tex;
+          P.cur = { kind, pipes: new Map(), draws: 0, sz: tx ? tx.width + "x" + tx.height + " " + tx.format : "" };
           P.passes.push(P.cur);
           const tw = { querySet: P.qs, beginningOfPassWriteIndex: P.n * 2, endOfPassWriteIndex: P.n * 2 + 1 };
           P.n++;
@@ -132,7 +134,7 @@ const UEWG = {
           const top = ms.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, 5);
           console.log(`[gpuprof] frame ${frame}: ${total.toFixed(1)} ms GPU in ${n} passes; slowest: ` + top.map(([v, i]) => {
             const ps = passes[i], pp = [...ps.pipes].sort((a, b) => b[1] - a[1]).slice(0, 3);
-            return `#${i} ${ps.kind} ${v.toFixed(1)} ms ${ps.draws} draws [` + pp.map(([id, c]) => { const pl = g.o[id] || {}; return `pipe ${id} vs ${pl.__vs} ps ${pl.__ps} x${c}`; }).join(", ") + "]";
+            return `#${i} ${ps.kind} ${v.toFixed(1)} ms ${ps.draws} draws${ps.sz ? " " + ps.sz : ""} [` + pp.map(([id, c]) => { const pl = g.o[id] || {}; return `pipe ${id} vs ${pl.__vs} ps ${pl.__ps} x${c}`; }).join(", ") + "]";
           }).join(" | "));
           // the pixel shader behind the worst pass, once
           const worst = passes[top[0][1]];
@@ -186,7 +188,7 @@ ${P.shaders.get(sh)}`); break; }
     g.fail = (what, e) => g.guard(what, () => { throw e; });
     g.guard = (what, fn) => { try { fn(); } catch (e) { g.skip.threw++; g.skip.last = `${what}: ${e.message} @ ${(e.stack || "").split("\n").slice(1, 3).join(" < ")}`; if (g.errors++ < 40) console.log(`[webgpu] ${what}: ${e.message}`); } };
     g.skip = { nopass: 0, nopipe: 0, threw: 0, last: "" };
-    g.hitch = { last: 0, tex: 0, texPx: 0, upBytes: 0, sh: 0, pipe: 0, psh: 0, ppipe: 0, rb: 0, bytes: 0, req: 0, fms: 0, logged: 0 };
+    g.hitch = { last: 0, tex: 0, texPx: 0, upBytes: 0, sh: 0, pipe: 0, psh: 0, ppipe: 0, rb: 0, bytes: 0, req: 0, fms: 0, logged: 0, smMs: 0, smMax: 0, psmMs: 0, psmMax: 0 };
     // debug: window.uewCaptureFrame = N reads back every render target of frame N into Module.uewgCaptured
     g.capFrame = (typeof window != "undefined" && window.uewCaptureFrame) | 0;
     g.cap = null;
@@ -419,8 +421,89 @@ ${P.shaders.get(sh)}`); break; }
     g.capShaders = {};
     g.passCache = new Map();
     g.hitchGpu = typeof location !== "undefined" && /[?&]gpuhitch=1(&|$)/.test(location.search);
-    g.tm = (typeof location !== "undefined" && /[?&]gputime=1(&|$)/.test(location.search))
-      ? { draw: 0, ndraw: 0, pass: 0, npass: 0, clear: 0, present: 0, write: 0, nwrite: 0, frames: 0 } : null;
+    // ?slowframe=1: log frames over 19.5 ms with the JS time inside each kind of WebGPU call;
+    // ?gpuwait=1: how long submitted frames take to finish on the GPU (300-frame percentiles)
+    const qsf = typeof location !== "undefined" && /[?&]slowframe=1(&|$)/.test(location.search);
+    const qgp = typeof location !== "undefined" && /[?&]gputime=1(&|$)/.test(location.search);
+    g.sfOn = qsf;
+    g.gwOn = typeof location !== "undefined" && /[?&]gpuwait=1(&|$)/.test(location.search);
+    g.tm = (qgp || qsf)
+      ? { draw: 0, ndraw: 0, pass: 0, npass: 0, clear: 0, present: 0, write: 0, nwrite: 0, frames: 0, period: qgp } : null;
+    g.sf = { last: 0, up: 0, logs: 0 };
+    // ?deferpipes=1: when a draw needs a render pipeline that is still compiling, record the rest of the frame's
+    // command stream and let the RHI thread keep encoding (creating and starting the compile of every later pipeline
+    // in the frame) instead of blocking at the first one; the recorded commands replay at Present once the compiles
+    // are done. See dpReplayAll below.
+    {
+      const m = typeof location !== "undefined" && /[?&]deferpipes=(\d+)/.exec(location.search);
+      g.dpOn = m ? +m[1] !== 0 : !!(typeof window !== "undefined" && window.uewDefaults && window.uewDefaults.deferpipes);
+    }
+    g.dpActive = false; g.dpReplay = false; g.dq = null; g.dpScratch = 0; g.dpScratchN = 0;
+    g.dpStart = () => {
+      if (g.dpActive) return;
+      g.dpActive = true; g.dpStartAt = performance.now();
+      // a long wait while pipelines compile freezes the picture: pause the worklet too, so the queued sound neither
+      // runs dry (a dropout) nor plays ahead of the frozen visuals; it resumes where it stopped
+      clearTimeout(g.dpHoldTimer);
+      // (the 250-500 ms sound queue covers shorter freezes; only a longer one pauses the sound, after 300 ms)
+      g.dpHoldTimer = setTimeout(() => {
+        if (!g.dpActive) return;
+        const A = Module.uewAudio;
+        if (A && A.ctx && A.ctx.state === "running" && !g.dpHeld) {
+          g.dpHeld = A;
+          A.hold = true;
+          try { A.ctx.suspend(); } catch (e) {}
+          if (A.dbg) console.log(`[audio] picture frozen for ${(performance.now() - g.dpStartAt).toFixed(0)} ms (pipeline compile): sound paused`);
+        }
+      }, 300);
+      if (!g.dpFns) g.dpFns = { d: _uewg_draw, b: _uewg_begin_pass_bin, p: _uewg_dispatch, ct: _uewg_copy_texture,
+        cb: _uewg_copy_buffer, cc: _uewg_clear_color, cd: _uewg_clear_depth, cl: _uewg_clear_buffer, gm: _uewg_gen_mips,
+        bc: _uewg_buffer_copy, br: _uewg_buffer_copy_ring, tr: _uewg_texture_copy_ring, et: _uewg_expand_typed };
+    };
+    g.dpArgs = (k, a) => { (g.dq || (g.dq = [])).push([k, a]); };
+    g.dpPtr = (k, p) => {
+      const I = HEAP32, s = (p >>> 0) >> 2; let i = s;
+      if (k === "d") {
+        i += 2; const ng = I[s + 1];
+        for (let j = 0; j < ng; j++) i += 2 + I[i + 1];
+        const nvb = I[i++]; i += 3 * nvb + 6 + 4 + 1 + 4 + 6;
+        if (I[i - 6] !== 0) i += 3;
+      } else if (k === "b") i = s + 1 + 2 * I[s] + 3;
+      else if (k === "p") i = s + 4 + I[s + 2] + 4;
+      (g.dq || (g.dq = [])).push([k, I.slice(s, i)]);
+    };
+    g.dpReplayAll = () => {
+      clearTimeout(g.dpHoldTimer); g.dpHoldTimer = 0;
+      const held = g.dpHeld;
+      if (held) {
+        g.dpHeld = null;
+        // the mixer stays asleep (A.hold) until the context is really running again, so no false "underrun" at resume
+        try {
+          const pr = held.ctx.resume();
+          if (pr && pr.then) pr.then(() => { held.hold = false; }, () => { held.hold = false; });
+          else held.hold = false;
+        } catch (e) { held.hold = false; }
+        if (held.dbg) console.log("[audio] picture running again: sound resumed");
+      }
+      const q = g.dq, rel = g.dpRel, ret = g.dpRet, F = g.dpFns;
+      g.dq = null; g.dpRel = null; g.dpRet = null; g.dpActive = false;
+      g.dpReplay = true;
+      try {
+        if (q) for (let i = 0; i < q.length; i++) {
+          const k = q[i][0], a = q[i][1];
+          if (k === "d" || k === "b" || k === "p") { const sp = Module.uewDeferScratch | 0; HEAP32.set(a, sp >> 2); F[k](sp); }
+          else F[k](...a);
+        }
+        if (ret) for (const id of ret) _uewg_retire(id);
+        if (rel) for (const id of rel) _uewg_release(id);
+      } finally { g.dpReplay = false; }
+      if (q) {
+        g.dpFrames = (g.dpFrames || 0) + 1; g.dpCmds = (g.dpCmds || 0) + q.length;
+        const el = performance.now() - (g.dpStartAt || 0);
+        if (el > 50) console.log(`[defer] ${q.length} commands held ${el.toFixed(0)} ms while new pipelines compiled`);
+        g.dpStartAt = undefined;
+      }
+    };
     g.stat = { pass: 0, reopen: 0, write: 0, writeBytes: 0, ringCopy: 0, texWrite: 0, bg: 0, draws: 0 };
     g.openPass = () => {
       g.stat.pass++;
@@ -466,6 +549,7 @@ ${P.shaders.get(sh)}`); break; }
   uewg_expand_typed__sig: 'viiiiii',
   uewg_expand_typed: function (srcId, dstId, first, n, fmt, bpe) {
     const g = Module.uewg, src = g.o[srcId], dst = g.o[dstId];
+    if (g.dpActive) { g.dpArgs("et", [srcId, dstId, first, n, fmt, bpe]); return; }
     if (!src || !dst || !n) return;
     if (!g.expand) {
       const m = g.device.createShaderModule({ code: `struct P { first: u32, n: u32, fmt: u32, bpe: u32 }
@@ -562,6 +646,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_buffer_copy__sig: 'viiiii',
   uewg_buffer_copy: function (src, srcOff, dst, dstOff, size) {
     const g = Module.uewg, a = g.o[src], b = g.o[dst];
+    if (g.dpActive) { g.dpArgs("bc", [src, srcOff, dst, dstOff, size]); return; }
     if (!a || !b) return;
     g.endPass();
     const n = Math.min(size, a.size - srcOff, b.size - dstOff) & ~3;
@@ -571,6 +656,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_buffer_copy_ring__sig: 'viiiii',
   uewg_buffer_copy_ring: function (ringOff, dst, dstOff, size, ringUsed) {
     const g = Module.uewg, b = g.o[dst];
+    if (g.dpActive) { g.dpArgs("br", [ringOff, dst, dstOff, size, ringUsed]); return; }
     if (!b) return;
     g.endPass();
     const n = Math.min(size, b.size - dstOff);
@@ -609,6 +695,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_texture_copy_ring__sig: 'viiiiiiiiiii',
   uewg_texture_copy_ring: function (ringOff, id, mip, x, y, z, w, h, d, bpr, rows) {
     const g = Module.uewg, t = g.o[id];
+    if (g.dpActive) { g.dpArgs("tr", [ringOff, id, mip, x, y, z, w, h, d, bpr, rows]); return; }
     if (!t) return;
     if (/^(bc|etc2|eac|astc)/.test(t.format)) { w = (w + 3) & ~3; h = (h + 3) & ~3; }
     g.endPass();
@@ -659,12 +746,17 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (window.uewShaderPatch) code = window.uewShaderPatch(code) || code;
     g.hitch.sh++;
     if (window.uewLogCreates) console.log(`[create] shader ${code.length} chars`);
+    const sm0 = performance.now();
     const m = g.device.createShaderModule({ code });
+    const smMs = performance.now() - sm0;
+    g.hitch.smMs += smMs; g.hitch.smMax = Math.max(g.hitch.smMax, smMs);
+    if (smMs > 30) console.log(`[create] shader module ${smMs.toFixed(0)} ms (${code.length} chars)`);
     if (Module.uewgDebug) console.log("[webgpu] shader " + code);
     m.getCompilationInfo().then(info => {
       for (const x of info.messages) if (x.type === "error" && g.errors++ < 40) console.log(`[webgpu] shader ${x.lineNum}:${x.linePos} ${x.message}`);
     });
     const id = g.add(m);
+    m.__len = code.length;
     if (g.capFrame) g.capShaders[id] = code;
     if (window.uewKeepShaders) { if (!g.keptShaders) g.keptShaders = {}; g.keptShaders[id] = code; }
     if (g.prof) g.prof.shaders.set(id, code);
@@ -700,7 +792,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       const id = g.add(null);
       g.pendingPipes++;
       g.pending.add(id);
-      g.device.createRenderPipelineAsync(desc).then(p => { g.o[id] = done(p); g.pendingPipes--; g.pending.delete(id); Module.uewWake && Module.uewWake(); },
+      const t0 = performance.now();
+      g.device.createRenderPipelineAsync(desc).then(p => { const ms = performance.now() - t0; if (ms > 250) { const vl = g.o[d.vs] && g.o[d.vs].__len || 0, pl = d.ps && g.o[d.ps] && g.o[d.ps].__len || 0; console.log(`[create] pipeline compiled ${ms.toFixed(0)} ms (vs ${d.vs}: ${vl} chars, ps ${d.ps}: ${pl} chars)`); } g.o[id] = done(p); g.pendingPipes--; g.pending.delete(id); Module.uewWake && Module.uewWake(); },
         e => { g.pendingPipes--; g.pending.delete(id); Module.uewWake && Module.uewWake(); if (g.errors++ < 40) console.log("[webgpu] pipeline " + e.message); });
       return id;
     }
@@ -711,6 +804,17 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   // 1 when the pipeline can be used (or failed), 0 while it is still compiling and should be waited for
   uewg_pipe_ready__sig: 'ii',
   uewg_pipe_ready: function (id) { const g = Module.uewg; return g.skipPending || !g.pending.has(id) ? 1 : 0; },
+  // deferred command stream while new pipelines compile (?deferpipes=1)
+  uewg_defer_on__sig: 'i',
+  uewg_defer_on: function () { return Module.uewg.dpOn ? 1 : 0; },
+  uewg_defer_active__sig: 'i',
+  uewg_defer_active: function () { return Module.uewg.dpActive ? 1 : 0; },
+  uewg_defer_pending__sig: 'i',
+  uewg_defer_pending: function () { const g = Module.uewg; return g.dpActive && g.pendingPipes > 0 ? g.pendingPipes : 0; },
+  uewg_defer_replay__sig: 'v',
+  uewg_defer_replay: function () { const g = Module.uewg; if (g.dpActive) g.dpReplayAll(); },
+  uewg_set_defer_scratch__sig: 'vpi',
+  uewg_set_defer_scratch: function (p, n) { Module.uewDeferScratch = p >>> 0; Module.uewDeferScratchN = n; },
 
   uewg_compute_pipeline_create__sig: 'iii',
   uewg_compute_pipeline_create: function (layoutId, cs) {
@@ -783,6 +887,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_retire__sig: 'vi',
   uewg_retire: function (id) {
     const g = Module.uewg, x = g.o[id];
+    if (g.dpActive) { (g.dpRet || (g.dpRet = [])).push(id); return; }
     if (!x) return;
     if (x instanceof GPUBuffer || x instanceof GPUTexture) x.destroy();
     g.o[id] = null;
@@ -793,6 +898,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_release__sig: 'vi',
   uewg_release: function (id) {
     const g = Module.uewg, x = g.o[id];
+    if (g.dpActive) { (g.dpRel || (g.dpRel = [])).push(id); return; }
     if (!x) return;
     if (x instanceof GPUBuffer || x instanceof GPUTexture) x.destroy();
     g.o[id] = null;
@@ -803,6 +909,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_begin_pass_bin__sig: 'vp',
   uewg_begin_pass_bin: function (ptr) {
     const g = Module.uewg;
+    if (g.dpActive) { g.dpPtr("b", ptr); return; }
     const tm0 = g.tm ? performance.now() : 0;
     g.passBudget();
     g.endPass(true);
@@ -880,6 +987,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_clear_color__sig: 'viiddddi',
   uewg_clear_color: function (view, slice, cr, cg, cb, ca, ringUsed) {
     const g = Module.uewg;
+    if (g.dpActive) { g.dpArgs("cc", [view, slice, cr, cg, cb, ca, ringUsed]); return; }
     const tm0 = g.tm ? performance.now() : 0;
     g.endPass(true);
     const d = { color: [{ view: g.o[view], slice, clear: [cr, cg, cb, ca] }] };
@@ -891,6 +999,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_clear_depth__sig: 'viiidii',
   uewg_clear_depth: function (view, hasSt, flags, depth, stencil, ringUsed) {
     const g = Module.uewg;
+    if (g.dpActive) { g.dpArgs("cd", [view, hasSt, flags, depth, stencil, ringUsed]); return; }
     const tm0 = g.tm ? performance.now() : 0;
     g.endPass(true);
     const z = { view: g.o[view], stencil: hasSt };
@@ -911,6 +1020,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_draw__sig: 'vp',
   uewg_draw: function (p) { try {
     const g = Module.uewg;
+    if (g.dpActive) { g.dpPtr("d", p); return; }
+    if (g.dpOn && !g.dpReplay && !g.o[HEAP32[(p >>> 0) >> 2]]) { g.dpStart(); g.dpPtr("d", p); return; }
     const tm0 = g.tm ? performance.now() : 0;
     // a copy or dispatch since the last draw ended the pass: carry on with the same targets
     if (!g.pass && g.lastPass) { g.stat.reopen++; g.openPass(); }
@@ -1044,6 +1155,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_dispatch__sig: 'vp',
   uewg_dispatch: function (p) { Module.uewg.guard("dispatch", () => {
     const g = Module.uewg, I = HEAP32;
+    if (g.dpActive) { g.dpPtr("p", p); return; }
+    if (g.dpOn && !g.dpReplay && !g.o[I[(p >>> 0) / 4]]) { g.dpStart(); g.dpPtr("p", p); return; }
     let i = p / 4;
     const pipe = g.o[I[i++]];
     const cb = I[i++], ndyn = I[i++];
@@ -1126,6 +1239,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_copy_texture__sig: 'viiiiiiiiiiiiiii',
   uewg_copy_texture: function (src, smip, slayer, sx, sy, sz, dst, dmip, dlayer, dx, dy, dz, w, h, d) {
     const g = Module.uewg;
+    if (g.dpActive) { g.dpArgs("ct", [src, smip, slayer, sx, sy, sz, dst, dmip, dlayer, dx, dy, dz, w, h, d]); return; }
     g.endPass();
     const isC = t => t && /^(bc|etc2|eac|astc)/.test(t.format);
     if (g.o[src] && g.o[dst] && isC(g.o[src]) !== isC(g.o[dst])) {
@@ -1154,6 +1268,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_clear_buffer__sig: 'viii',
   uewg_clear_buffer: function (id, off, size) {
     const g = Module.uewg, b = g.o[id];
+    if (g.dpActive) { g.dpArgs("cl", [id, off, size]); return; }
     if (!b) return;
     g.endPass();
     const n = Math.min(size, b.size - off) & ~3;
@@ -1164,6 +1279,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_gen_mips__sig: 'vi',
   uewg_gen_mips: function (id) { Module.uewg.guard("mips", () => {
     const g = Module.uewg, t = g.o[id];
+    if (g.dpActive) { g.dpArgs("gm", [id]); return; }
     if (!(t instanceof GPUTexture) || t.mipLevelCount < 2 || t.dimension !== "2d" || /^(bc|depth|stencil)|int$/.test(t.format)) return;
     g.endPass();
     if (!g.mipMod) {
@@ -1300,6 +1416,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_copy_buffer__sig: 'viiiii',
   uewg_copy_buffer: function (src, soff, dst, doff, size) {
     const g = Module.uewg, s = g.o[src], d = g.o[dst];
+    if (g.dpActive) { g.dpArgs("cb", [src, soff, dst, doff, size]); return; }
     if (!s || !d) return;
     g.endPass();
     const n = Math.min((size + 3) & ~3, s.size - soff, d.size - doff);
@@ -1314,15 +1431,34 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (g.prof) g.prof.frameEnd();
     // long frames: what happened in them (new shaders and pipelines, file downloads)
     const now = performance.now(), h = g.hitch, F = Module.uewFiles || {};
+    if (g.fsOn === undefined) g.fsOn = typeof location !== "undefined" && /[?&]framestat=1(&|$)/.test(location.search);
+    if (g.fsOn) {
+      const fs0 = g.fs || (g.fs = { last: 0, d: [], n: 0 });
+      if (fs0.last) {
+        const d = now - fs0.last;
+        if (fs0.n > 120) {
+          fs0.d.push(d);
+          if (fs0.d.length >= 600) {
+            const a = fs0.d.slice().sort((x, y) => x - y), q = p => a[Math.min(a.length - 1, Math.floor(a.length * p))];
+            let o20 = 0, o25 = 0, o33 = 0;
+            for (const v of a) { if (v > 20) o20++; if (v >25) o25++; if (v > 33.4) o33++; }
+            console.log(`[framestat] 600 frames: avg ${(a.reduce((s, v) => s + v, 0) / a.length).toFixed(1)} ms, p50 ${q(.5).toFixed(1)}, p90 ${q(.9).toFixed(1)}, p99 ${q(.99).toFixed(1)}, max ${a[a.length - 1].toFixed(0)}; >20ms ${o20}, >25ms ${o25}, >33ms ${o33}`);
+            fs0.d = [];
+          }
+        }
+        fs0.n++;
+      }
+      fs0.last = now;
+    }
     const dt = h.last ? now - h.last : 0, prev = h.avg || dt;
     if (h.last) h.avg = h.avg ? h.avg * 0.9 + dt * 0.1 : dt;
     // a hitch: over 100 ms and well over the recent frames (a slow device's every frame isn't one)
     if (h.last && dt > 100 && dt > 2.5 * prev && g.frames > 60 && h.logged < 300) {
       h.logged++;
-      console.log(`[hitch] ${(now - h.last).toFixed(0)} ms frame: ${h.sh + h.psh} new shaders, ${h.pipe + h.ppipe} new pipelines (this frame and the one before), ${h.rb} GPU readbacks, ` +
+      console.log(`[hitch] ${(now - h.last).toFixed(0)} ms frame: ${h.sh + h.psh} new shaders (createShaderModule ${(h.smMs + h.psmMs).toFixed(0)} ms, max ${Math.max(h.smMax, h.psmMax).toFixed(0)}), ${h.pipe + h.ppipe} new pipelines (this frame and the one before), ${h.rb} GPU readbacks, ` +
         `${(((F.fetched || 0) - h.bytes) / 1048576).toFixed(1)} MB in ${(F.requests || 0) - h.req} downloads (${((F.fetchMs || 0) - h.fms).toFixed(0)} ms waiting)`);
     }
-    h.last = now; h.psh = h.sh; h.ppipe = h.pipe; h.sh = 0; h.pipe = 0; h.rb = 0; h.bytes = F.fetched || 0; h.req = F.requests || 0; h.fms = F.fetchMs || 0;
+    h.last = now; h.psh = h.sh; h.ppipe = h.pipe; h.sh = 0; h.pipe = 0; h.rb = 0; h.psmMs = h.smMs; h.psmMax = h.smMax; h.smMs = 0; h.smMax = 0; h.bytes = F.fetched || 0; h.req = F.requests || 0; h.fms = F.fetchMs || 0;
     g.endPass();
     if (!g.blit) {
       const code = `@group(0) @binding(0) var t: texture_2d<f32>; @group(0) @binding(1) var s: sampler;
@@ -1377,10 +1513,34 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (tm0) {
       const tm = g.tm;
       tm.present += performance.now() - tm0;
-      if (++tm.frames >= 600) {
+      if (g.sfOn) {
+        const sf = g.sf, dt = sf.last ? now - sf.last : 0, raf = Module.uewRafDt || 0;
+        // the previous frame's interval, then this one's (frames logged skip the first 90)
+        if (sf.last && dt > 19.5 && g.frames > 90 && sf.logs < 400) {
+          sf.logs++;
+          const rn = Module.uewRafN | 0, ticks = sf.rafN === undefined ? -1 : rn - sf.rafN;
+          console.log(`[slow] ${dt.toFixed(1)} ms frame (raf ${raf.toFixed(1)}, since rAF ${(now - (Module.uewRafAt || now)).toFixed(1)} ms, rAF ticks ${ticks}): js draw ${tm.draw.toFixed(2)} x${tm.ndraw} pass ${tm.pass.toFixed(2)} x${tm.npass} clear ${tm.clear.toFixed(2)} write ${tm.write.toFixed(2)} x${tm.nwrite} present ${tm.present.toFixed(2)}; new sh ${h.psh} pipe ${h.ppipe}, pending ${g.pendingPipes}; up ${(((h.upBytes || 0) - sf.up) / 1048576).toFixed(1)} MB`);
+        }
+        sf.rafN = Module.uewRafN | 0;
+        sf.last = now; sf.up = h.upBytes || 0;
+        tm.present = tm.draw = tm.pass = tm.clear = tm.write = 0; tm.ndraw = tm.npass = tm.nwrite = tm.frames = 0;
+      } else if (++tm.frames >= 600) {
         console.log(`[gputime] avg ms/frame over 600 frames: present ${(tm.present / 600).toFixed(2)}, draw ${(tm.draw / 600).toFixed(2)} x${Math.round(tm.ndraw / 600)}, pass ${(tm.pass / 600).toFixed(2)} x${Math.round(tm.npass / 600)}, write ${(tm.write / 600).toFixed(2)} x${Math.round(tm.nwrite / 600)}`);
         tm.present = tm.draw = tm.pass = tm.clear = tm.write = 0; tm.ndraw = tm.npass = tm.nwrite = tm.frames = 0;
       }
+    }
+    if (g.gwOn) {
+      const gt0 = performance.now();
+      g.queue.onSubmittedWorkDone().then(() => {
+        const ms = performance.now() - gt0;
+        const q = g.gwq || (g.gwq = []);
+        q.push(ms);
+        if (q.length >= 300) {
+          const a = q.slice().sort((x, y) => x - y);
+          g.gwq = [];
+          console.log(`[gpuwait] 300 frames: p50 ${a[150].toFixed(1)}, p90 ${a[270].toFixed(1)}, p99 ${a[297].toFixed(1)}, max ${a[299].toFixed(0)} ms`);
+        }
+      }, () => {});
     }
   },
 

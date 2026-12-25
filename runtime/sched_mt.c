@@ -360,6 +360,7 @@ static int weight(const char* n)
     for (size_t i = 0; i < sizeof busy / sizeof *busy; i++) if (strstr(n, busy[i])) return 16;
     return 1;
 }
+/* ?rtoffpage=1: the rendering thread moves off the page's thread once there is an RHI thread (see on_page) */
 static int on_page(const char* n)
 {
     if (strstr(n, "RHIThread") || strstr(n, "RHISubmission")) { has_rhi_thread = 1; return 1; }

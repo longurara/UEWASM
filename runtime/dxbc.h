@@ -82,6 +82,10 @@ typedef struct DxWgslOpts {
        WGSL only allows flushing and a GPU may keep denormals in a multiply (one did), so this is what makes the result
        match D3D11 exactly. It adds work to every float instruction, so it is off by default */
     int flush_denorm;
+    /* ?fastwgsl=1: emit native arithmetic (plain div/sqrt/rsqrt, min/max, i32()/u32(), saturate) instead of the
+       spec-exact special-value guard sequences. On D3D12/Windows the hardware instructions have D3D11 semantics, so
+       normal values are identical; the guards only matter for NaN/Inf/denormal/out-of-range edge cases. */
+    int fast;
 } DxWgslOpts;
 
 const char* dxbc_wgsl_helpers(void);

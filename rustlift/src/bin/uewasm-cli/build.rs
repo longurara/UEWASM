@@ -412,7 +412,9 @@ pub fn build_wasm(out: &Path, o: &Wasm, log: Log, progress: Progress) -> Res<Pat
             "exe": ps(&root.join(exe_rel)), "fallback_icon": ps(&assets_dir().join("uewasm.ico")), "placeholders": o.placeholders,
             "cache_mb": cache_mb, "gpu_mb": gpu_mb, "threads": o.threads, "seed": quality_files(exe_rel, &o.quality), "mem64": o.mem64,
             "steam": {"mode": o.steam, "url": o.webworks_url, "relay": o.relay, "versions": steam_versions(root)}, "wisp": wisp,
-            "epic": epic_config(&root.join(exe_rel), o)}), log, progress)?;
+            "epic": epic_config(&root.join(exe_rel), o),
+            // per-port default query switches (UEW_QUERY_DEFAULTS='{"deferpipes":1}'), the URL overrides them
+            "query_defaults": std::env::var("UEW_QUERY_DEFAULTS").ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({}))}), log, progress)?;
         for (mark, on, what) in [("uew-relay", o.relay, "the relay"), ("uew-wisp", o.wisp && o.wisp_url.is_none(), "the WISP server")] {
             let p = web.join(mark);
             if on {

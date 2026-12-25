@@ -521,6 +521,7 @@ fn shell(j: &Value) {
         .replace("__SEED__", &js("seed", json!({})))
         .replace("__FPS__", jb("show_fps"))
         .replace("__ASYNC__", jb("async_shaders"))
+        .replace("__DEFAULTS__", &js("query_defaults", json!({})))
         .replace("__DEBUG__", jb("debug_panel"))
         .replace("__PLACEHOLDERS__", jb("placeholders"))
         .replace("__CACHEMB__", &int(j, "cache_mb", 640).to_string())
@@ -531,12 +532,16 @@ fn shell(j: &Value) {
     let mem64 = flag(j, "mem64");
     // match the tag itself, not tag + newline: checkouts on Windows can have CRLF line endings in shell.html
     if st(j, "threads") == "real" {
-        let load = if mem64 {
-            COI_LOAD.replace("  if (self.crossOriginIsolated)", "  if (!window.uewEnvOk) {}\n  else if (self.crossOriginIsolated)")
-        } else {
-            COI_LOAD.to_string()
-        };
-        html = html.replace(GAME_JS_TAG, &format!("{}{load}", if mem64 { MEM64_CHECK } else { "" }));
+        // the preflight runs first (WebGPU; plus Memory64 only for 64-bit memory builds; wasm32 sets uewMem32), then
+        // coi-load starts game.js once the page is cross-origin isolated. The preflight file ends with a plain coop
+        // loader script; strip that so there is exactly one loader (the isolation-aware one in coi-load).
+        let mut pre = if mem64 { MEM64_CHECK.to_string() } else { format!("<script>window.uewMem32 = true;</script>\n{}", MEM64_CHECK) };
+        if let Some(i) = pre.rfind("<script>if (window.uewEnvOk) document.write(") {
+            if let Some(k) = pre[i..].find("</script>") {
+                pre.replace_range(i..i + k + "</script>".len(), "");
+            }
+        }
+        html = html.replace(GAME_JS_TAG, &format!("{pre}{COI_LOAD}"));
         fs::write(web.join("coi-sw.js"), COI_SW).unwrap_or_else(|e| die(&format!("coi-sw.js: {e}")));
     } else {
         if !html.contains(GAME_JS_TAG) { die("shell.html: game.js script tag not found"); }

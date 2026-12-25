@@ -259,7 +259,8 @@ addToLibrary({
   js_audio_open: function (rate) {
     if (Module.uewAudio) return 1;
     if (typeof AudioContext === "undefined" || !globalThis.AudioWorkletNode) return 0;
-    const A = Module.uewAudio = { ctx: new AudioContext({ sampleRate: rate, latencyHint: "playback" }), node: null, pushed: 0, start: -1, rate, pending: [], dbg: false, wu: null };
+    const A = Module.uewAudio = { ctx: new AudioContext({ sampleRate: rate, latencyHint: "playback" }), node: null, pushed: 0, start: -1, rate, pending: [], dbg: false, wu: null,
+      lastE: -1, slowUntil: 0, underrunUntil: 0, frameMs: 0, lastFrameAt: 0 };
     try { A.dbg = /[?&]audiodebug=1(&|$)/.test(location.search); } catch (e) {}
     const code = `class P extends AudioWorkletProcessor {
         constructor() { super(); this.q = []; this.off = 0; this.empty = 0; this.frames = 0; this.last = 0; this.msgs = 0; this.port.onmessage = (e) => { this.q.push(e.data); this.msgs++; }; }
@@ -297,6 +298,9 @@ addToLibrary({
   js_audio_queued: function () {
     const A = Module.uewAudio;
     if (!A) return 0;
+    // a deliberate pause while the picture is frozen waiting for pipelines: keep the mixer asleep and the queued
+    // audio intact (currentTime is frozen while the context is suspended)
+    if (A.hold) return A.rate;
     // until the page may play sound, time still passes (games wait for sounds to end) and samples are dropped
     const live = A.ctx.state === "running" && !!A.node;
     const now = live ? A.ctx.currentTime : performance.now() / 1000;
@@ -305,11 +309,36 @@ addToLibrary({
     // the worklet ran dry: start counting again from now
     if (A.pushed < played) { A.start = now; A.pushed = 0; return 0; }
     const q = Math.round(A.pushed - played);
+    // the worklet's cumulative empty-sample counter grew: an underrun was audible; ask for extra headroom for a while
+    if (A.wu) {
+        if (A.lastE < 0) A.lastE = A.wu.e;
+        else if (A.wu.e > A.lastE) {
+            const d = A.wu.e - A.lastE;
+            A.lastE = A.wu.e;
+            A.underrunUntil = performance.now() + 15000;
+            if (A.dbg) console.log(`[audio] worklet underrun +${d} samples: extra buffer headroom for 15 s`);
+        }
+    }
     if (A.dbg && now - (A.dbgT || 0) >= 5) {
         A.dbgT = now;
-        console.log(`[audio] state=${A.ctx.state} t=${now.toFixed(2)} queued=${(q / A.rate * 1000).toFixed(0)}ms base=${((A.ctx.baseLatency || 0) * 1000).toFixed(0)}ms pushed=${A.pushed} worklet=${JSON.stringify(A.wu)}`);
+        const pnow = performance.now();
+        const ex = Math.max(pnow < A.slowUntil ? Math.round(A.rate * 0.25) : 0, pnow < A.underrunUntil ? Math.round(A.rate * 0.5) : 0);
+        console.log(`[audio] state=${A.ctx.state} t=${now.toFixed(2)} queued=${(q / A.rate * 1000).toFixed(0)}ms base=${((A.ctx.baseLatency || 0) * 1000).toFixed(0)}ms extra=${Math.round(ex / A.rate * 1000)}ms pushed=${A.pushed} worklet=${JSON.stringify(A.wu)}`);
     }
     return q;
+},
+  js_audio_extra__proxy: 'sync',
+  js_audio_extra__sig: 'i',
+  js_audio_extra: function () {
+    const A = Module.uewAudio;
+    if (!A) return 0;
+    const now = performance.now();
+    let extra = 0;
+    // slow frames (below ~26 fps on average, or a single frame over 75 ms): +250 ms so the worklet rides out long frames
+    if (now < A.slowUntil) extra = Math.round(A.rate * 0.25);
+    // after an actual underrun: +500 ms until the scene gets smooth again
+    if (now < A.underrunUntil) extra = Math.max(extra, Math.round(A.rate * 0.5));
+    return extra;
 },
   js_audio_restart__proxy: 'sync',
   js_audio_restart__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -405,7 +434,10 @@ addToLibrary({
   host_query_flag__sig: 'ip',
   host_query_flag: function (name) {
     if (typeof location === "undefined") return 0;
-    return new RegExp("[?&]" + UTF8ToString(name) + "=1(&|$)").test(location.search) ? 1 : 0;
+    const n = UTF8ToString(name), m = new RegExp("[?&]" + n + "=(\\d+)(&|$)").exec(location.search);
+    if (m) return +m[1] ? 1 : 0;
+    const d = typeof window !== "undefined" && window.uewDefaults;
+    return d && d[n] !== undefined ? (d[n] ? 1 : 0) : 0;
 },
   // a game opening a web page (an Epic account sign-in, a store link): a new tab, or, when the browser blocks tabs not
   // opened by a click, a bar the player clicks
@@ -451,8 +483,10 @@ addToLibrary({
   host_query_int__sig: 'ip',
   host_query_int: function (name) {
     if (typeof location === "undefined") return 0;
-    const m = new RegExp("[?&]" + UTF8ToString(name) + "=(\\d+)").exec(location.search);
-    return m ? +m[1] : 0;
+    const n = UTF8ToString(name), m = new RegExp("[?&]" + n + "=(\\d+)").exec(location.search);
+    if (m) return +m[1];
+    const d = typeof window !== "undefined" && window.uewDefaults;
+    return d && d[n] !== undefined ? (+d[n] | 0) : 0;
 },
   web_trace_filter__proxy: 'sync',
   web_trace_filter__deps: ['$UTF8ToString', '$stringToNewUTF8'],
@@ -1031,11 +1065,27 @@ addToLibrary({
     Module.uewFramePending = 1;
     const go = () => {
       Module.uewFramePending = 0;
+      { const rn = performance.now(); Module.uewRafDt = Module.uewRafLast ? rn - Module.uewRafLast : 0; Module.uewRafLast = rn; Module.uewRafAt = rn; Module.uewRafN = (Module.uewRafN | 0) + 1; }
       Module.uewFrameSeq = (Module.uewFrameSeq | 0) + 1;
       // the count lives in wasm memory, so threads on every core see it
       HEAP32[Module.uewFrameSeqPtr / 4] = Module.uewFrameSeq;
       const w = Module.uewIdleWake;
       if (w) { Module.uewIdleWake = null; w(); }
+      const A = Module.uewAudio;
+      if (A) {
+        const t = performance.now();
+        if (A.lastFrameAt) {
+          const dt = t - A.lastFrameAt;
+          A.frameMs = A.frameMs ? A.frameMs * 0.8 + dt * 0.2 : dt;
+          if (dt > 75 || A.frameMs > 38) {
+            if (t >= A.slowUntil) {
+              A.slowUntil = t + 10000;
+              if (A.dbg) console.log(`[audio] slow frame (${dt.toFixed(0)} ms, avg ${A.frameMs.toFixed(0)} ms): extra buffer headroom for 10 s`);
+            }
+          }
+        }
+        A.lastFrameAt = t;
+      }
     };
     (typeof requestAnimationFrame !== "undefined" ? requestAnimationFrame : setTimeout)(go);
   },

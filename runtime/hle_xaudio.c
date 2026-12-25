@@ -428,7 +428,8 @@ static void audio_thread(CPU* c)
     sched_set_prio();
     for (;;) {
         int produced = 0;
-        int target = audio_target_frames();
+        /* target = base ?audioq= plus the page's adaptive extra headroom (more while frames are slow or after an underrun) */
+        int target = audio_target_frames() + host_audio_extra();
         uint64_t now = host_ticks_ns();
         if (engine_running && master && last) {
             if (now - last > longest) longest = now - last;
@@ -1148,7 +1149,7 @@ static void wo_loop(CPU* c)
     static float out[2 * PASS];
     sched_set_prio();
     for (;;) {
-        if (!wo.open || wo.paused || !wo.qn || host_audio_queued() > audio_target_frames()) { sched_sleep(c, 5); continue; }
+        if (!wo.open || wo.paused || !wo.qn || host_audio_queued() > audio_target_frames() + host_audio_extra()) { sched_sleep(c, 5); continue; }
         int n = 0;
         double step = (double)wo.rate / RATE;
         uint32_t fs = wo.ch * (wo.flt ? 4 : wo.bits / 8);

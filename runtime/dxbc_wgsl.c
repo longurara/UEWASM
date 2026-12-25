@@ -178,7 +178,10 @@ static void assign(Tw* tr, Op* d, int kind, int sat, const char* expr)
     /* ?ftz: a denormal result of float maths becomes a signed zero, before _sat sees it */
     if (tr->ftz && kind == K_F) { sp(&fx, "uew_ftz%d(%s)", n, expr); expr = fx.p; }
     /* sat(NaN) is 0 in D3D11 (min(1, max(0, x)) with D3D's min and max, which return the non-NaN operand); WGSL's saturate is not defined for NaN */
-    if ((sat || tr->sat) && kind == K_F) sp(&v, "uew_sat%d(%s)", n, expr);
+    if ((sat || tr->sat) && kind == K_F) {
+        if (tr->opt && tr->opt->fast) sp(&v, "saturate(%s)", expr);
+        else sp(&v, "uew_sat%d(%s)", n, expr);
+    }
     else sp(&v, "%s", expr);
     free(fx.p);
     Str f = { 0 };
@@ -235,7 +238,8 @@ static void bin_minmax(Tw* tr, Op** o, int sat, const char* op)
     Str a = { 0 }, b = { 0 }, e = { 0 };
     src(tr, &a, o[1], m, 0, K_F);
     src(tr, &b, o[2], m, 0, K_F);
-    sp(&e, "select(%s(%s, %s), %s, (bitcast<%s>(%s) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))", op, a.p, b.p, b.p, vu, a.p, vu, vu);
+    if (tr->opt && tr->opt->fast) sp(&e, "%s(%s, %s)", op, a.p, b.p);
+    else sp(&e, "select(%s(%s, %s), %s, (bitcast<%s>(%s) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))", op, a.p, b.p, b.p, vu, a.p, vu, vu);
     assign(tr, o[0], K_F, sat, e.p);
     free(a.p);
     free(b.p);
@@ -265,7 +269,8 @@ static void un_rcp(Tw* tr, Op** o, int sat)
     const char *vu = vt(K_U, n), *vf = vt(K_F, n);
     Str a = { 0 }, e = { 0 };
     src(tr, &a, o[1], m, 0, K_F);
-    sp(&e, "select((%s(1.0) / %s), bitcast<%s>((bitcast<%s>(%s) & %s(0x80000000u)) | %s(0x7F800000u)), abs(%s) < %s(1.17549435e-38))",
+    if (tr->opt && tr->opt->fast) sp(&e, "(%s(1.0) / %s)", vf, a.p);
+    else sp(&e, "select((%s(1.0) / %s), bitcast<%s>((bitcast<%s>(%s) & %s(0x80000000u)) | %s(0x7F800000u)), abs(%s) < %s(1.17549435e-38))",
        vf, a.p, vf, vu, a.p, vu, vu, a.p, vf);
     assign(tr, o[0], K_F, sat, e.p);
     free(a.p);
@@ -298,7 +303,7 @@ static void bin_div(Tw* tr, Op** o, int sat)
     src(tr, &a, o[1], m, 0, K_F);
     src(tr, &b, o[2], m, 0, K_F);
     Str e = { 0 };
-    if (imm_normal_divisor(o[2], m)) {
+    if ((tr->opt && tr->opt->fast) || imm_normal_divisor(o[2], m)) {
         sp(&e, "(%s / %s)", a.p, b.p);
         assign(tr, o[0], K_F, sat, e.p);
     } else {
@@ -337,6 +342,13 @@ static void un_f2i(Tw* tr, Op** o, int kout)
     const char* zero = kout == K_U ? "0u" : "0";
     Str a = { 0 }, e = { 0 };
     src(tr, &a, o[1], m, 0, K_F);
+    if (tr->opt && tr->opt->fast) {
+        sp(&e, "%s(%s)", vo, a.p);
+        assign(tr, o[0], kout, 0, e.p);
+        free(a.p);
+        free(e.p);
+        return;
+    }
     if (kout == K_U)
         sp(&e, "select(select(%s(sa_), %s(0xFFFFFFFFu), sa_ >= %s(4294967296.0)), %s(0u), (bitcast<%s>(sa_) & %s(0x7FFFFFFFu)) > %s(0x7F800000u))",
            vo, vo, vf, vo, vu, vu, vu);
@@ -370,6 +382,13 @@ static void un_rsqrt(Tw* tr, Op** o, int sat, int is_rsq)
     const char *vu = vt(K_U, n), *vf = vt(K_F, n);
     Str a = { 0 }, e = { 0 };
     src(tr, &a, o[1], m, 0, K_F);
+    if (tr->opt && tr->opt->fast) {
+        sp(&e, "%s(%s)", is_rsq ? "inverseSqrt" : "sqrt", a.p);
+        assign(tr, o[0], K_F, sat, e.p);
+        free(a.p);
+        free(e.p);
+        return;
+    }
     char nanv[160], tiny[160], nanc[160];
     snprintf(nanv, sizeof nanv, "bitcast<%s>(bitcast<%s>(sa_) | %s(0x7FC00000u))", vf, vu, vu);
     snprintf(tiny, sizeof tiny, "abs(sa_) < %s(1.17549435e-38)", vf);

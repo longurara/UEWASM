@@ -1,8 +1,12 @@
 #include "com.h"
+#include "sched.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+uint64_t rt_dyn_thunk_slot(GuestFn fn, const char* kind, int slot, int nargs);
+void rt_dyn_fast(uint64_t t);
 
 static ComKind* kinds[64];
 static int nkinds;
@@ -45,19 +49,23 @@ static void qi(CPU* c)
         RET(0x80004002);
         return;
     }
-    ST32(THIS + 8, LD32(THIS + 8) + 1);
+    ST32(THIS + 8, com_ref_inc(THIS));
     STP(out, THIS);
     RET(0);
 }
-static void addref(CPU* c) { uint32_t n = (uint32_t)LD32(THIS + 8) + 1; ST32(THIS + 8, n); RET(n); }
+static void addref(CPU* c) { RET(com_ref_inc(THIS)); }
 static void release(CPU* c)
 {
-    uint32_t n = (uint32_t)LD32(THIS + 8);
+    uint32_t n = com_ref_get(THIS);
     if (!n) { RET(0); return; }
-    n--;
-    ST32(THIS + 8, n);
+    n = com_ref_dec(THIS);
     ComKind* k = com_kind(THIS);
-    if (!n && k && k->on_zero) k->on_zero(THIS);
+    if (!n && k && k->on_zero) {
+        /* the object's host side is freed here: the one slow path takes the global lock */
+        rt_lock();
+        k->on_zero(THIS);
+        rt_unlock();
+    }
     RET(n);
 }
 
@@ -90,7 +98,9 @@ void com_finalize(ComKind* k)
     for (int i = 0; i < k->nslots; i++) {
         GuestFn f = k->slots[i] ? k->slots[i] : com_generic[i];
         /* 32-bit COM methods are stdcall: the thunk pops `this` and the arguments */
-        uint64_t t = RT_G32 ? rt_dyn_thunk_n(f, k->name, k->nargs[i] ? k->nargs[i] : 1) : rt_dyn_thunk(f, k->name);
+        uint64_t t = RT_G32 ? rt_dyn_thunk_n(f, k->name, k->nargs[i] ? k->nargs[i] : 1)
+                            : rt_dyn_thunk_slot(f, k->name, i, 0);
+        if (f == qi || f == addref || f == release) rt_dyn_fast(t);
         STP(k->vtbl + (uint64_t)GP * i, t);
     }
 }

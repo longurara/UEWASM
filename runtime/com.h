@@ -30,4 +30,9 @@ void com_nargs(ComKind* k, const char* n);
 float com_fbits(uint64_t v);
 extern GuestFn com_generic[160];
 
+/* COM reference counts: AddRef/Release/QueryInterface run without the global lock (rt.c dyn_fast), so they are atomic */
+static inline uint32_t com_ref_inc(uint64_t obj) { return __atomic_fetch_add((uint32_t*)G2H(obj + 8), 1, __ATOMIC_RELAXED) + 1; }
+static inline uint32_t com_ref_dec(uint64_t obj) { return __atomic_fetch_sub((uint32_t*)G2H(obj + 8), 1, __ATOMIC_ACQ_REL) - 1; }
+static inline uint32_t com_ref_get(uint64_t obj) { return __atomic_load_n((uint32_t*)G2H(obj + 8), __ATOMIC_RELAXED); }
+
 #define THIS A1
