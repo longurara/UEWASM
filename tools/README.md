@@ -1,12 +1,12 @@
-# Prebuilt tools (Windows x64)
+﻿# Prebuilt tools (Windows x64)
 
 These are release builds of the Rust tools in `rustlift/` for Windows x64:
 
-- `uewasm-cli.exe` — command line driver (`recomp`, `serve`, `test`, `install-emsdk`, …)
-- `uewrecomp.exe`, `uewlift.exe` — x86-64 lifter / linker
-- `uewbuild.exe` — Emscripten compile/link + page shell writer
-- `uewpack.exe` — game file packager
-- `uewserve.exe` — local web server / relay
+- `uewasm-cli.exe` â€” command line driver (`recomp`, `serve`, `test`, `install-emsdk`, â€¦)
+- `uewrecomp.exe`, `uewlift.exe` â€” x86-64 lifter / linker
+- `uewbuild.exe` â€” Emscripten compile/link + page shell writer
+- `uewpack.exe` â€” game file packager
+- `uewserve.exe` â€” local web server / relay
 
 `setup-from-game.bat` (in the outer `drunken_wasm` repository) copies these into
 `rustlift/target/release/` when the binaries are missing, so cloning the repository and pointing the setup
@@ -19,4 +19,4 @@ cargo build --release --manifest-path UEWASM\rustlift\Cargo.toml
 
 or run `setup-from-game.bat <game folder> --rebuild-tools`.
 
-Built from the `rustlift` sources in this repository at commit `5d1ad45` (Windows x64, Rust 1.100.1).
+Built from the `rustlift` sources in this repository (Windows x64, Rust 1.100.1).

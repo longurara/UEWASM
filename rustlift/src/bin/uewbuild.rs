@@ -529,18 +529,19 @@ fn shell(j: &Value) {
         .replace("__EPIC__", &js("epic", json!({ "mode": "off" })))
         .replace("__WISP__", &js("wisp", json!({})));
     let mem64 = flag(j, "mem64");
-    let tag = format!("{GAME_JS_TAG}\n");
+    // match the tag itself, not tag + newline: checkouts on Windows can have CRLF line endings in shell.html
     if st(j, "threads") == "real" {
         let load = if mem64 {
             COI_LOAD.replace("  if (self.crossOriginIsolated)", "  if (!window.uewEnvOk) {}\n  else if (self.crossOriginIsolated)")
         } else {
             COI_LOAD.to_string()
         };
-        html = html.replace(&tag, &format!("{}{load}", if mem64 { MEM64_CHECK } else { "" }));
+        html = html.replace(GAME_JS_TAG, &format!("{}{load}", if mem64 { MEM64_CHECK } else { "" }));
         fs::write(web.join("coi-sw.js"), COI_SW).unwrap_or_else(|e| die(&format!("coi-sw.js: {e}")));
     } else {
         if mem64 {
-            html = html.replace(&tag, &format!("{MEM64_CHECK}<script>if (window.uewEnvOk) document.write('<script src=\"game.js\"><\\/script>');</script>\n"));
+            if !html.contains(GAME_JS_TAG) { die("shell.html: game.js script tag not found"); }
+            html = html.replace(GAME_JS_TAG, &format!("{MEM64_CHECK}<script>if (window.uewEnvOk) document.write('<script src=\"game.js\"><\\/script>');</script>"));
         }
         let _ = fs::remove_file(web.join("coi-sw.js"));
     }
