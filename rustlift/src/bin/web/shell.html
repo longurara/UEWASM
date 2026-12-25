@@ -11,7 +11,19 @@
   canvas { position: absolute; inset: 0; margin: auto; max-width: 100%; max-height: 100%; aspect-ratio: __W__ / __H__;
            width: 100%; height: auto; outline: none; touch-action: none; }
   @media (min-aspect-ratio: __W__ / __H__) { canvas { width: auto; height: 100%; } }
-  #status { position: fixed; left: 16px; bottom: 12px; font: 13px system-ui, sans-serif; color: #9a9a9a; pointer-events: none; }
+  #status { position: fixed; left: 50%; bottom: 46px; transform: translateX(-50%); max-width: 92vw; box-sizing: border-box;
+            text-align: center; font: 600 14px/1.35 system-ui, sans-serif; color: #f4e9ef; background: rgba(0,0,0,.66);
+            padding: 7px 13px; border-radius: 9px; pointer-events: none; z-index: 10; white-space: pre-wrap; }
+  #status:empty { display: none; }
+  #err { position: fixed; inset: 0; z-index: 100; display: none; align-items: safe center; justify-content: center; padding: 22px;
+         overflow: auto; background: rgba(14, 0, 8, .94); color: #fff; font: 15px/1.5 system-ui, sans-serif; text-align: left; }
+  #err.on { display: flex; }
+  #err .box { max-width: 640px; width: 100%; }
+  #err h2 { margin: 0 0 10px; font-size: 20px; line-height: 1.25; color: #ff6aa8; }
+  #err pre { margin: 0 0 14px; white-space: pre-wrap; word-break: break-word; font: 13px/1.45 ui-monospace, Consolas, monospace; color: #ffd9e8; }
+  #err small { display: block; color: #b9a7b1; font-size: 12px; }
+  #err a { display: inline-block; margin: 0 0 14px; padding: 9px 14px; border-radius: 9px; background: #ff4fa3; color: #140008;
+           font-weight: 700; text-decoration: none; }
   #credit { position: fixed; left: 10px; bottom: 7px; font: 12px/1.2 system-ui, sans-serif; color: rgba(255,255,255,.62);
             text-shadow: 0 1px 2px #000, 0 0 6px #000; pointer-events: none; z-index: 5; letter-spacing: .2px; }
   #fps { position: fixed; left: 8px; top: 6px; font: 600 13px ui-monospace, Consolas, monospace; color: #e8e8e8; background: #000a;
@@ -51,6 +63,34 @@
 </script>
 <div id="status">Loading…</div>
 <div id="fps"></div>
+<div id="err"><div class="box"><h2 id="errtitle"></h2><pre id="errmsg"></pre><a id="errlink" target="_blank" rel="noopener" style="display:none"></a><small>Ghi lại nội dung trên rồi báo lại giúp mình (kèm model máy / phiên bản iOS hoặc trình duyệt).</small></div></div>
+<script>
+  // full-screen readable error (the tiny status line is easy to miss on a phone, where it just looks like a black page)
+  window.uewError = function (title, detail) {
+    try {
+      document.getElementById("status").textContent = "";
+      document.getElementById("errtitle").textContent = title || "Lỗi";
+      document.getElementById("errmsg").textContent = detail || "";
+      var lm = String(detail || "").match(/https?:\/\/[^\s]+/);
+      var a = document.getElementById("errlink");
+      if (a) {
+        if (lm && /lite/i.test(lm[0])) { a.href = lm[0]; a.textContent = "Mở bản nhẹ (wasm32) →"; a.style.display = "inline-block"; }
+        else a.style.display = "none";
+      }
+      document.getElementById("err").classList.add("on");
+      console.error("[error] " + title + (detail ? ": " + detail : ""));
+    } catch (_) {}
+  };
+  // errors before the first rendered frame would otherwise leave a black page with nothing on it
+  window.addEventListener("error", function (e) {
+    if (e && e.message && !(window.Module && Module.uewPresents)) window.uewError("Lỗi khi khởi động game", e.message);
+  });
+  window.addEventListener("unhandledrejection", function (e) {
+    if (window.Module && Module.uewPresents) return;
+    var r = e && e.reason;
+    window.uewError("Lỗi khi khởi động game", r && r.message ? r.message : String(r));
+  });
+</script>
 <script>
   // frame counter: Ctrl+Shift+F toggles it (remembered), ?fps=1 or ?fps=0 in the address overrides
   (() => {
@@ -128,7 +168,11 @@
       });
       WebAssembly.instantiateStreaming(new Response(body, { headers: { "Content-Type": "application/wasm" } }), imports)
         .then(r => done(r.instance, r.module))
-        .catch(e => { status.textContent = "Failed to load: " + e.message; });
+        .catch(e => {
+          status.textContent = "Failed to load: " + e.message;
+          if (window.uewError) window.uewError("Không tải / khởi động được game", String(e && e.message || e) +
+            "\n\nNếu đang dùng iPhone/iPad: game cần iOS 27.3+ (WebAssembly Memory64) và nhiều RAM; Safari iOS có thể dừng trang nếu thiếu bộ nhớ.");
+        });
       return {};
     };
   }

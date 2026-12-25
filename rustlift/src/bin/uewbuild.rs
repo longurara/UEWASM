@@ -532,7 +532,7 @@ fn shell(j: &Value) {
     let tag = format!("{GAME_JS_TAG}\n");
     if st(j, "threads") == "real" {
         let load = if mem64 {
-            COI_LOAD.replace("  if (self.crossOriginIsolated)", "  if (!window.uewMem64Ok) {}\n  else if (self.crossOriginIsolated)")
+            COI_LOAD.replace("  if (self.crossOriginIsolated)", "  if (!window.uewEnvOk) {}\n  else if (self.crossOriginIsolated)")
         } else {
             COI_LOAD.to_string()
         };
@@ -540,7 +540,7 @@ fn shell(j: &Value) {
         fs::write(web.join("coi-sw.js"), COI_SW).unwrap_or_else(|e| die(&format!("coi-sw.js: {e}")));
     } else {
         if mem64 {
-            html = html.replace(&tag, &format!("{MEM64_CHECK}<script>if (window.uewMem64Ok) document.write('<script src=\"game.js\"><\\/script>');</script>\n"));
+            html = html.replace(&tag, &format!("{MEM64_CHECK}<script>if (window.uewEnvOk) document.write('<script src=\"game.js\"><\\/script>');</script>\n"));
         }
         let _ = fs::remove_file(web.join("coi-sw.js"));
     }
