@@ -5,6 +5,7 @@
   const BLOCK = 1 << 20;
   const F = Module.uewFiles = {
     base: Module.uewDataUrl || "data/", part: 16 << 20, cacheMax: (+new URLSearchParams(location.search).get("cachemb") || Module.uewCacheMB || 640) << 20,
+    dataVer: "",
     files: [], byPath: new Map(), dirs: new Map(), cache: new Map(), cacheBytes: 0, pending: new Map(), next: new Map(),
     fetched: 0,
   };
@@ -63,6 +64,109 @@
     return s;
   };
 
+  // ---- persistent block cache (Cache Storage) ---------------------------------------------------------------
+  // Every real 1 MB data block is stored unpacked in Cache Storage under a synthetic URL, versioned by a hash of
+  // data/index.txt. Later visits (or evicted RAM-cache blocks) read blocks from disk instead of downloading them
+  // again. ?pcache=0 turns it off; ?pcache=reset clears it first (debug / tests).
+  const PC = F.pcache = {
+    on: false, name: "", cache: null, have: new Set(), cachedBytes: 0, hits: 0, hitBytes: 0, misses: 0,
+    writes: 0, writeBytes: 0, errors: 0, writeOff: false, writing: new Set(),
+  };
+  const PW = { q: [], active: 0, max: 3, flush: [] };
+  const hash53 = s => {
+    let h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+    for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 2654435761); h2 = Math.imul(h2 ^ c, 1597334677); }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
+  };
+  const blockBytes = (id, b) => Math.min(BLOCK, F.files[id].size - b * BLOCK);
+  const purl = k => location.origin + "/__uew_data/v1/" + F.dataVer + "/" + Math.floor(k / 1048576) + "/" + (k % 1048576);
+  F.pcacheInfo = () => ({
+    on: PC.on, name: PC.name, cachedBlocks: PC.have.size, cachedBytes: PC.cachedBytes, hits: PC.hits, hitBytes: PC.hitBytes,
+    misses: PC.misses, writes: PC.writes, writeBytes: PC.writeBytes, errors: PC.errors, writeOff: PC.writeOff,
+    pendingWrites: PW.q.length + PW.active,
+  });
+  F.pcacheOpen = async () => {
+    const q = new URLSearchParams(location.search);
+    if (q.get("pcache") === "0" || E || typeof caches === "undefined" || !/^https?:$/.test(location.protocol) || !F.dataVer) return;
+    try {
+      const name = "uew-data-v1-" + F.dataVer;
+      if (q.get("pcache") === "reset") { for (const n of await caches.keys()) if (n.startsWith("uew-data-")) await caches.delete(n); }
+      const cache = await caches.open(name);
+      for (const n of await caches.keys()) if (n.startsWith("uew-data-") && n !== name) await caches.delete(n).catch(() => {});
+      const reqs = await cache.keys();
+      let bytes = 0;
+      for (const r of reqs) {
+        let m = null;
+        try { m = /\/(\d+)\/(\d+)$/.exec(new URL(r.url).pathname); } catch (e) {}
+        let ok = false;
+        if (m) {
+          const id = +m[1], b = +m[2], f = F.files[id];
+          if (f && !f.stub && !f.mem && b < Math.ceil(f.size / BLOCK)) {
+            const k = key(id, b);
+            if (!PC.have.has(k)) { PC.have.add(k); bytes += blockBytes(id, b); }
+            ok = true;
+          }
+        }
+        if (!ok) cache.delete(r).catch(() => {});
+      }
+      Object.assign(PC, { on: true, name, cache, cachedBytes: bytes });
+      console.log(`[files] persistent cache: ${PC.have.size} blocks (${bytes >> 20} MB) in "${name}"`);
+    } catch (e) { PC.on = false; PC.cache = null; console.log("[files] persistent cache unavailable: " + (e && e.message || e)); }
+  };
+  const pcGet = async (id, b) => {
+    if (!PC.on) return null;
+    const k = key(id, b);
+    if (!PC.have.has(k)) return null;
+    try {
+      const r = await PC.cache.match(purl(k));
+      if (!r) { PC.have.delete(k); PC.cachedBytes -= blockBytes(id, b); PC.misses++; return null; }
+      const buf = new Uint8Array(await r.arrayBuffer());
+      if (buf.byteLength !== blockBytes(id, b)) {
+        PC.have.delete(k); PC.cachedBytes -= blockBytes(id, b); PC.cache.delete(purl(k)).catch(() => {}); PC.misses++; return null;
+      }
+      PC.hits++; PC.hitBytes += buf.byteLength;
+      return buf;
+    } catch (e) { PC.misses++; return null; }
+  };
+  const pcPump = () => {
+    while (PW.active < PW.max && PW.q.length) {
+      const job = PW.q.shift();
+      PW.active++;
+      (async () => {
+        try {
+          const r = new Response(job.buf, { headers: { "content-type": "application/octet-stream", "content-length": String(job.buf.byteLength) } });
+          await PC.cache.put(purl(job.k), r);
+          if (!PC.have.has(job.k)) { PC.have.add(job.k); PC.cachedBytes += blockBytes(Math.floor(job.k / 1048576), job.k % 1048576); }
+          PC.writes++; PC.writeBytes += job.buf.byteLength;
+        } catch (e) {
+          PC.errors++;
+          if (!PC.writeErrLogged) {
+            PC.writeErrLogged = true;
+            console.log("[files] persistent cache write failed: " + (e && e.name || "Error") + ": " + (e && e.message || e));
+            if (e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || ""))) console.log("[files] persistent cache disabled (browser storage full); continuing without disk cache");
+          }
+          if (e && (e.name === "QuotaExceededError" || /quota/i.test(e.message || ""))) PC.writeOff = true;
+        } finally {
+          PC.writing.delete(job.k); PW.active--; job.res();
+          pcPump();
+        }
+      })();
+    }
+    if (!PW.active && !PW.q.length && PW.flush.length) { const w = PW.flush; PW.flush = []; for (const fn of w) fn(); }
+  };
+  const pcStore = (k, buf) => {
+    if (!PC.on || PC.writeOff || PC.have.has(k) || PC.writing.has(k)) return null;
+    return new Promise(res => {
+      if (PW.q.length >= 512) { res(); return; }   // on-demand best effort; full preload awaits each batch
+      PC.writing.add(k);
+      PW.q.push({ k, buf, res });
+      pcPump();
+    });
+  };
+  const pcFlush = () => (PW.q.length || PW.active) ? new Promise(r => PW.flush.push(r)) : Promise.resolve();
+
   const get = k => {
     const v = F.cache.get(k);
     if (v) { F.cache.delete(k); F.cache.set(k, v); }
@@ -72,11 +176,11 @@
   // ?cachetrace=1: every block the game reads (its key) and every block that arrives (-key-1), in order, to replay
   // against other cache sizes and policies offline
   const TR = F.trace = new URLSearchParams(location.search).get("cachetrace") ? [] : null;
-  const put = (k, buf) => {
-    if (F.cache.has(k)) return;
+  const put = (k, buf, src) => {
+    if (F.cache.has(k)) return null;
     if (TR) TR.push(-k - 1);
-    // a block downloaded before and evicted since: what a too-small cache costs
-    if (F.seen.has(k)) F.refetched += buf.byteLength; else F.seen.add(k);
+    // a block downloaded before and evicted since: what a too-small cache costs (not when it comes from the disk cache)
+    if (F.seen.has(k)) { if (src !== "pc") F.refetched += buf.byteLength; } else F.seen.add(k);
     F.cache.set(k, buf);
     F.cacheBytes += buf.byteLength;
     // every 128 blocks (128 MiB): what the cache costs and what a too-small one re-downloads (uewasm-cli test reads this)
@@ -86,9 +190,13 @@
       F.cache.delete(k0);
       F.cacheBytes -= v0.byteLength;
     }
+    if (src === "pc") return null;
+    const id = Math.floor(k / 1048576), b = k % 1048576, f = F.files[id];
+    return f && !f.stub && !f.mem ? pcStore(k, buf) : null;
   };
   const name = (id, part) => part ? `${id}.${part}` : `${id}`;
-  const url = (id, part) => F.base + name(id, part);
+  // data parts carry ?v=<index hash> so HTTP caches and the persistent block cache never mix builds
+  const url = (id, part) => F.base + name(id, part) + (F.dataVer ? "?v=" + F.dataVer : "");
   // bytes [from, to) of one part (all of it when from is null): over HTTP, or from the page itself in a single-file build
   const E = Module.uewEmbed;
   const fetchPart = async (id, part, from, to) => {
@@ -172,8 +280,9 @@
     if (hit) return hit;
     let p = F.pending.get(k);
     if (!p) {
-      p = download(F.files[id], b).then(buf => { F.pending.delete(k); F.failed.delete(k); put(k, buf); Module.uewWake(); return buf; },
-                                         e => { F.pending.delete(k); F.failed.add(k); Module.uewWake(); throw e; });
+      p = pcGet(id, b).then(local => local ? { buf: local, pc: true } : download(F.files[id], b).then(buf => ({ buf, pc: false })))
+        .then(r => { F.pending.delete(k); F.failed.delete(k); put(k, r.buf, r.pc ? "pc" : undefined); Module.uewWake(); return r.buf; },
+              e => { F.pending.delete(k); F.failed.add(k); Module.uewWake(); throw e; });
       F.pending.set(k, p);
     }
     return p;
@@ -227,6 +336,8 @@
     for (let b = b0; b <= b1; b++) {
       const k = key(id, b);
       if (F.cache.has(k) || F.pending.has(k)) { go(); continue; }
+      // already on disk in the persistent cache: load it with block() instead of fetching it again
+      if (PC.have.has(k)) { go(); block(id, b).catch(() => {}); continue; }
       if (run.length && L[run[0]].part != L[b].part) go();
       run.push(b);
     }
@@ -275,9 +386,25 @@
     }
     try { localStorage.setItem(T.key, runs.map(r => r.join(":")).join(",")); } catch (e) {}
   };
-  // ---- optional "download all game data" (no on-demand downloads during scene changes) --------------------------
-  // All real data blocks are fetched once into the block cache; the cache limit is raised so nothing is evicted.
+  // ---- optional "download all game data" (persistent cache: no downloads during scene changes) ---------------
+  // Blocks already in the persistent Cache Storage need no network at all: a later visit with every block cached
+  // starts "ready" immediately and the game reads blocks from disk on demand. Missing blocks are downloaded once,
+  // kept in memory for this session and saved to the persistent block cache for the next visit.
   F.enableFullCache = () => { F.cacheMax = Math.max(F.cacheMax, (F.totalBytes || 0) + (64 << 20)); };
+  const realStats = () => {
+    let n = 0, bytes = 0, total = 0;
+    for (const f of F.files) {
+      if (f.stub || f.mem) continue;
+      const nb = Math.ceil(f.size / BLOCK);
+      for (let b = 0; b < nb; b++) {
+        total++;
+        const k = key(f.id, b);
+        if (PC.have.has(k) || F.cache.has(k)) { n++; bytes += blockBytes(f.id, b); }
+      }
+    }
+    return { n, bytes, total };
+  };
+  F.realStats = realStats;
   F.updateFullBtn = () => {
     const b = F.fullBtn; if (!b) return;
     const mb = n => Math.round((n || 0) / 1048576);
@@ -287,56 +414,83 @@
     else { b.textContent = `Download all game data (${mb(F.totalBytes)} MB)`; b.classList.remove("done", "err"); b.disabled = false; }
   };
   F.preloadAll = async () => {
-    // Range requests group consecutive blocks of one 16 MB part, up to 8 MB each (about 140 requests for 1.09 GB)
+    const start = realStats();
+    // missing blocks only; group consecutive blocks of one 16 MB part into Range requests up to 8 MB
+    // (about 140 requests for 1.09 GB when nothing is cached yet)
     const jobs = [];
     for (const f of F.files) {
       if (f.stub || f.mem) continue;
       const L = layout(f);
       let i = 0;
       while (i < L.length) {
+        const k = key(f.id, i);
+        if (F.cache.has(k) || PC.have.has(k) || F.pending.has(k)) { i++; continue; }
         const part = L[i].part, off0 = L[i].off;
         let j = i, bytes = 0;
-        while (j < L.length && L[j].part === part && (j === i || bytes + L[j].len <= (8 << 20))) { bytes += L[j].len; j++; }
+        while (j < L.length && L[j].part === part && (j === i || bytes + L[j].len <= (8 << 20))) {
+          const kj = key(f.id, j);
+          if (F.cache.has(kj) || PC.have.has(kj) || F.pending.has(kj)) break;
+          bytes += L[j].len; j++;
+        }
         const last = L[j - 1];
-        jobs.push({ f, part, b0: i, b1: j - 1, from: off0, to: last.off + last.len });
+        jobs.push({ f, part, from: off0, to: last.off + last.len, blocks: Array.from({ length: j - i }, (_, x) => i + x) });
         i = j;
       }
     }
-    const cached = j => { for (let b = j.b0; b <= j.b1; b++) if (!F.cache.has(key(j.f.id, b))) return false; return true; };
-    const jb = j => j.to - j.from;
-    const todo = jobs.filter(j => !cached(j));
-    F.fullDone = F.totalBytes - todo.reduce((a, j) => a + jb(j), 0);
-    F.updateFullBtn();
+    const stat = F.lastPreload = { startBlocks: start.n, startBytes: start.bytes, netReq: 0, netBytes: 0, blocks: 0 };
+    // register pending promises up front so game reads / boot prefetch wait for them instead of downloading again
+    for (const job of jobs) {
+      const raw = new Promise((res, rej) => {
+        job.start = () => {
+          (async () => {
+            let lastErr = null;
+            for (let attempt = 0; attempt < 4; attempt++) {
+              try {
+                if (attempt) await new Promise(r => setTimeout(r, 500 << (attempt - 1)));
+                const r = await fetchPart(job.f.id, job.part, job.from, job.to);
+                let buf = r.buf;
+                if (r.status == 200 && buf.length >= job.to) buf = buf.slice(job.from, job.to);
+                if (buf.length != job.to - job.from) throw new Error(`HTTP ${r.status}: ${buf.length} bytes for ${url(job.f.id, job.part)}`);
+                stat.netReq++; stat.netBytes += buf.length;
+                res(buf); return;
+              } catch (e) { lastErr = e; }
+            }
+            rej(lastErr || new Error("download failed"));
+          })();
+        };
+      });
+      raw.catch(() => {});
+      job.promises = job.blocks.map(b => {
+        const k = key(job.f.id, b), e = layout(job.f)[b];
+        const pr = raw.then(buf => unpack(job.f, b, buf.slice(e.off - job.from, e.off - job.from + e.len)))
+          .then(async v => {
+            F.pending.delete(k); F.failed.delete(k);
+            const w = put(k, v); if (w) await w;
+            F.fullDone = Math.min(F.totalBytes, (F.fullDone || 0) + blockBytes(job.f.id, b));
+            stat.blocks++; F.updateFullBtn(); Module.uewWake();
+            return v;
+          }, e => {
+            F.pending.delete(k); F.failed.add(k); Module.uewWake(); throw e;
+          });
+        pr.catch(() => {});
+        F.pending.set(k, pr);
+        return pr;
+      });
+    }
     let next = 0, failed = null;
     const worker = async () => {
       for (;;) {
         if (failed) return;
-        const j = todo[next++]; if (!j) return;
-        let ok = false, lastErr = null;
-        for (let attempt = 0; attempt < 4 && !ok; attempt++) {
-          try {
-            if (attempt) await new Promise(r => setTimeout(r, 500 << (attempt - 1)));
-            const r = await fetchPart(j.f.id, j.part, j.from, j.to);
-            let buf = r.buf;
-            if (r.status === 200 && buf.length >= j.to) buf = buf.subarray(j.from, j.to);
-            if (buf.length !== j.to - j.from) throw new Error(`HTTP ${r.status}: ${buf.length} bytes for ${url(j.f.id, j.part)}`);
-            const L = layout(j.f);
-            for (let b = j.b0; b <= j.b1; b++) {
-              const k = key(j.f.id, b);
-              if (F.cache.has(k)) continue;
-              const e = L[b];
-              put(k, await unpack(j.f, b, buf.subarray(e.off - j.from, e.off - j.from + e.len)));
-            }
-            ok = true;
-          } catch (e) { lastErr = e; }
-        }
-        if (!ok) { failed = lastErr || new Error("download failed"); return; }
-        F.fullDone = Math.min(F.totalBytes, (F.fullDone || 0) + jb(j));
-        F.updateFullBtn();
+        const job = jobs[next++]; if (!job) return;
+        try { job.start(); await Promise.all(job.promises); }
+        catch (e) { failed = failed || e; }
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
     if (failed) throw failed;
+    await pcFlush();
+    F.fullDone = F.totalBytes;
+    F.updateFullBtn();
   };
   F.startPreload = () => {
     if (!F.fullWanted) {
@@ -344,11 +498,21 @@
       try { localStorage.setItem("uewFull", "1"); } catch (e) {}
     }
     if (F.fullState === "busy" || F.fullState === "done") return;
+    // ask the browser not to evict the data cache (best effort)
+    try { if (navigator.storage && navigator.storage.persist) navigator.storage.persist().then(g => { PC.persisted = g; }, () => {}); } catch (e) {}
+    F.failed.clear();
+    const st = realStats();
+    if (st.n === st.total) {
+      F.fullState = "done"; F.fullDone = F.totalBytes; F.updateFullBtn();
+      console.log(`[files] full game data: all ${st.total} blocks (${st.bytes >> 20} MB) are local - 0 downloads needed`);
+      return;
+    }
     F.enableFullCache();
-    F.fullState = "busy"; F.fullDone = 0; F.updateFullBtn();
+    F.fullState = "busy"; F.fullDone = st.bytes; F.updateFullBtn();
     F.preloadAll().then(() => {
       F.fullState = "done"; F.updateFullBtn();
-      console.log(`[files] full game data loaded: ${F.cacheBytes >> 20} MB in cache (${F.totalBytes >> 20} MB of game data)`);
+      const p = F.lastPreload || { netReq: 0, netBytes: 0, startBytes: 0 }, info = F.pcacheInfo();
+      console.log(`[files] full game data ready (${F.totalBytes >> 20} MB): ${p.startBytes >> 20} MB already local, downloaded ${p.netBytes >> 20} MB in ${p.netReq} requests, persistent cache ${info.cachedBlocks}/${F.totalBlocks} blocks (${info.cachedBytes >> 20} MB)`);
     }, e => {
       F.fullState = "err"; F.updateFullBtn();
       console.log("[files] full game download failed: " + (e && e.message || e));
@@ -362,7 +526,7 @@
       document.head.appendChild(css);
       const b = document.createElement("button");
       b.id = "uewFullBtn"; b.type = "button";
-      b.title = "Download all game data once and keep it in memory: no downloads during scene changes (uses about 1.1 GB RAM)";
+      b.title = "Download all game data once and keep it cached in this browser (about 1.1 GB disk): no downloads during scene changes";
       b.addEventListener("click", () => { if (F.fullState === "busy" || F.fullState === "done") return; F.startPreload(); });
       document.body.appendChild(b);
       F.fullBtn = b;
@@ -398,16 +562,28 @@
         F.addVirtual(cfg + "Scalability.ini", "[PostProcessQuality@0]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n" +
           "[PostProcessQuality@1]\nr.EyeAdaptationQuality=2\nr.Tonemapper.Quality=5\n");
       }
-      // ?full=1 (or the top button / remembered choice): download all real game data into memory up front;
-      // ?full=0 turns the automatic choice and button off
+      // ?full=1 (or the top button / remembered choice): all game data must be local (persistent disk cache or
+      // this session); when every real block is already in the persistent cache the button is simply "ready"
+      // (0 downloads) and the game reads blocks from disk on demand. ?full=0 turns the automatic choice and the
+      // button off; ?pcache=0 disables the persistent disk cache.
       F.fullOff = q.get("full") === "0";
       if (q.get("full") === "1") { try { localStorage.setItem("uewFull", "1"); } catch (e) {} }
       else if (F.fullOff) { try { localStorage.setItem("uewFull", "0"); } catch (e) {} }
       F.totalBytes = F.files.reduce((a, f) => a + (f.stub || f.mem ? 0 : f.size), 0);
+      F.totalBlocks = realStats().total;
       let want = q.get("full") === "1";
       if (q.get("full") === null) { try { want = localStorage.getItem("uewFull") === "1"; } catch (e) {} }
       F.fullWanted = want && !F.fullOff;
-      if (F.fullWanted) F.enableFullCache();
+      if (F.fullWanted) {
+        const st = realStats();
+        if (st.n === st.total) {
+          F.fullState = "done"; F.fullDone = F.totalBytes;
+          console.log(`[files] full game data: all ${st.total} blocks (${st.bytes >> 20} MB) already cached on disk - 0 downloads needed`);
+        } else {
+          F.enableFullCache();
+          F.fullDone = st.bytes;
+        }
+      }
       F.fullUI();
     } catch (e) { console.log("[files] override failed: " + e); }
     T.key = "uewBoot:" + location.pathname + ":" + F.files.length + ":" + F.files.reduce((a, f) => (a + f.size) % 1e15, 0);
@@ -485,9 +661,17 @@
     }
   };
 
-  // the index (and the boot plan's downloads) start now, alongside the wasm download and compile
+  // the index (and the boot plan's downloads) start now, alongside the wasm download and compile; the persistent
+  // cache is opened (and its block list loaded) before boot so every read path can consult it synchronously
   const index = (E ? Promise.resolve(E.index) : fetch(F.base + "index.txt").then(r => r.ok ? r.text() : null))
-    .then(t => { if (t) { F.load(t); F.boot(); } else err("[files] no data/index.txt, game files unavailable"); })
+    .then(async t => {
+      if (t) {
+        F.load(t);
+        F.dataVer = hash53(t);
+        try { await F.pcacheOpen(); } catch (e) { console.log("[files] persistent cache: " + (e && e.message || e)); }
+        F.boot();
+      } else err("[files] no data/index.txt, game files unavailable");
+    })
     .catch(e => err(`[files] ${e.message}`));
   Module.preRun = [].concat(Module.preRun || []);
   Module.preRun.push(() => {
