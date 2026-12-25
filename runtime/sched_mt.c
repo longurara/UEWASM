@@ -554,15 +554,19 @@ static void sched_idle(uint64_t deadline)
 int sched_block(CPU* c, SchedCheck check, uint64_t deadline)
 {
     GThread* me = K->current;
+    uint64_t b0 = host_ticks_ns();
+    int r = 0;
     for (;;) {
-        if (check(me)) return 1;
-        if (host_ticks_ns() >= deadline) return 0;
+        if (check(me)) { r = 1; break; }
+        if (host_ticks_ns() >= deadline) { r = 0; break; }
         me->check = check;
         me->block_until = deadline;
         int switched = sched_yield(c);
         me->check = NULL;
         if (!switched) sched_idle(deadline);
     }
+    me->blk_ns += host_ticks_ns() - b0;
+    return r;
 }
 int sched_block_ext(CPU* c, SchedCheck check, uint64_t deadline)
 {
@@ -602,7 +606,8 @@ void sched_frame_report(void)
     /* ?perf=1: every 5 s, the average frame: each thread's run time and core, each core's idle time and lock waits */
     static int perf = -1;
     static uint64_t perf_t0, perf_frames, perf_lock[MAX_CARRIERS], perf_idle0[MAX_CARRIERS];
-    if (perf < 0) { perf = host_query_flag("perf"); perf_t0 = now; for (int i = 0; i < ncarriers; i++) perf_idle0[i] = carriers[i].idle_ns; }
+    static uint32_t perf_fs;
+    if (perf < 0) { perf = host_query_flag("perf"); perf_t0 = now; perf_fs = host_frame_seq(); for (int i = 0; i < ncarriers; i++) perf_idle0[i] = carriers[i].idle_ns; }
     if (perf) {
         perf_frames++;
         for (int i = 0; i < ncarriers; i++) perf_lock[i] += lock_wait_ns[i];
@@ -626,7 +631,29 @@ void sched_frame_report(void)
             }
             host_log("%s", line);
             rt_lock_report();
-            for (GThread* t = all_threads; t; t = t->all_next) t->acc_ns = 0;
+            /* ?perf=1: browser animation-frame ticks per game frame, who waits for them, and the non-frame block time */
+            { char pl[700]; uint32_t fs = host_frame_seq();
+              int pn = snprintf(pl, sizeof pl, "[pace] %u rAF ticks, %.2f per frame;", fs - perf_fs, (double)(fs - perf_fs) / fr);
+              perf_fs = fs;
+              for (GThread* t = all_threads; t && pn < (int)sizeof pl - 90; t = t->all_next) if (t->wf_calls)
+                  pn += snprintf(pl + pn, sizeof pl - pn, " %s(c%d) %u calls avg %.1f ms,", t->name[0] ? t->name : "thread", t->carrier, t->wf_calls, t->wf_ns / 1e6 / t->wf_calls);
+              host_log("%s", pl);
+            }
+            { char bl[700]; int bn = snprintf(bl, sizeof bl, "[block] per frame:");
+              for (int k = 0; k < 8; k++) {
+                  GThread* best = NULL; uint64_t bv = 0;
+                  for (GThread* t = all_threads; t; t = t->all_next) {
+                      if (t->acc_ns >= 13 * fr * 1000000ull) continue;   /* on-duty threads only, not those idle all frame */
+                      uint64_t v = t->blk_ns > t->wf_ns ? t->blk_ns - t->wf_ns : 0;
+                      if (v > bv) { bv = v; best = t; }
+                  }
+                  if (!best || bv < 50000 * fr || bn > (int)sizeof bl - 70) break;
+                  bn += snprintf(bl + bn, sizeof bl - bn, " %s(c%d) %.1f ms,", best->name[0] ? best->name : "thread", best->carrier, bv / 1e6 / fr);
+                  best->blk_ns = best->wf_ns;   /* consumed: exclude from the next pick */
+              }
+              host_log("%s", bl);
+            }
+            for (GThread* t = all_threads; t; t = t->all_next) { t->acc_ns = 0; t->wf_calls = 0; t->wf_ns = 0; t->blk_ns = 0; }
             perf_t0 = now;
             perf_frames = 0;
         }
@@ -640,6 +667,7 @@ void sched_wait_frame(CPU* c)
 {
     Carrier* k = K;
     GThread* me = k->current;
+    uint64_t t0 = host_ticks_ns();
     me->block_a = host_frame_seq();
     host_frame_request();
     me->frame_wait = 1;
@@ -647,6 +675,7 @@ void sched_wait_frame(CPU* c)
     sched_block(c, frame_check, ~0ull);
     me->frame_wait = 0;
     if (!--k->nframe_waiters) host_frame_done();
+    me->wf_calls++; me->wf_ns += host_ticks_ns() - t0;
 }
 static void switch_to(GThread* t)
 {

@@ -477,12 +477,9 @@ ${P.shaders.get(sh)}`); break; }
       const held = g.dpHeld;
       if (held) {
         g.dpHeld = null;
-        // the mixer stays asleep (A.hold) until the context is really running again, so no false "underrun" at resume
-        try {
-          const pr = held.ctx.resume();
-          if (pr && pr.then) pr.then(() => { held.hold = false; }, () => { held.hold = false; });
-          else held.hold = false;
-        } catch (e) { held.hold = false; }
+        // js_audio_queued clears A.hold as soon as the context is running again: the mixer then refills while the
+        // worklet's queued sound is still intact, and the queue accounting (start/pushed) is kept across the pause
+        try { held.ctx.resume(); } catch (e) { held.hold = false; }
         if (held.dbg) console.log("[audio] picture running again: sound resumed");
       }
       const q = g.dq, rel = g.dpRel, ret = g.dpRet, F = g.dpFns;
@@ -915,18 +912,21 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     g.endPass(true);
     const I = HEAP32;
     const o = ptr / 4, n = I[o];
-    let key = "" + n;
-    for (let k = 0; k < n * 2; k++) key += "," + I[o + 1 + k];
     const po = o + 1 + n * 2, depthView = I[po], stencil = I[po + 1], ro = I[po + 2];
-    key += "|" + depthView + ":" + stencil + ":" + ro;
-    const cache = g.passCache || (g.passCache = new Map());
-    let ent = cache.get(key);
+    // direct-mapped descriptor cache (256 slots) keyed by hash of the attachment ints: no string key per pass
+    const cache = g.passCache || (g.passCache = new Array(256).fill(null));
+    let h = (Math.imul(n, 2654435761) ^ Math.imul(depthView, 40503) ^ (stencil << 3) ^ (ro << 13)) >>> 0;
+    for (let k = 0; k < n * 2; k++) h = Math.imul(h ^ I[o + 1 + k], 16777619) >>> 0;
+    const slot = h & 255;
+    let ent = cache[slot];
     if (ent) {
+      if (ent.n !== n || ent.dv !== depthView || ent.st !== stencil || ent.ro !== ro) ent = null;
+      else {
+        const raw = ent.raw;
+        for (let k = 0; k < n * 2; k++) if (raw[k] !== I[o + 1 + k]) { ent = null; break; }
+      }
       // the descriptor is reused until one of its views is released or replaced
-      const ids = ent.ids;
-      let ok = true;
-      for (let k = 0; k < ids.length; k++) if (g.o[ids[k]] !== ent.objs[k]) { ok = false; break; }
-      if (!ok) ent = null;
+      if (ent) for (let k = 0, ids = ent.ids; k < ids.length; k++) if (g.o[ids[k]] !== ent.objs[k]) { ent = null; break; }
     }
     if (!ent) {
       const colorAttachments = [], ids = [], objs = [];
@@ -950,9 +950,10 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
         }
         ids.push(depthView); objs.push(view);
       }
-      ent = { colorAttachments, depthStencilAttachment, ids, objs };
-      if (cache.size >= 256) cache.clear();
-      cache.set(key, ent);
+      const raw = new Int32Array(n * 2);
+      for (let k = 0; k < n * 2; k++) raw[k] = I[o + 1 + k];
+      ent = { colorAttachments, depthStencilAttachment, ids, objs, n, dv: depthView, st: stencil, ro, raw };
+      cache[slot] = ent;
     }
     const colorAttachments = ent.colorAttachments, depthStencilAttachment = ent.depthStencilAttachment;
     // the reopen descriptor always loads; the first opening takes over matching pending clears

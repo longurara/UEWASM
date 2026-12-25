@@ -599,8 +599,7 @@ static void ctx_get_data(CPU* c)
                 if (ticket != last) fresh++;
                 last = ticket;
                 if (fresh < 3) {
-                    /* a caller polling the same query in a loop is waiting for the GPU: sleep 1 ms, but wake at once
-                       if the browser reports the timestamp (uewWake) */
+                    /* polling the same query in a loop: sleep 1 ms, but wake at once on the timestamp's uewWake */
                     if (polls > 2) {
                         gd_wait_ticket = ticket;
                         uint64_t w0 = host_ticks_ns();
@@ -893,7 +892,21 @@ static void sc_present(CPU* c)
     if (gpu->present) gpu->present(bb, bb ? bb->width : 0, bb ? bb->height : 0);
     reap();
     sched_frame_report();
-    sched_wait_frame(c);
+    /* Present pacing: wait for the next browser frame only when no animation frame has passed since the previous
+       present (the display is still showing the last frame). When this frame took longer than one refresh, present
+       right away instead of slipping a whole extra refresh (16-19 ms frames landed on two rAF ticks: 52 fps instead
+       of the chain's 59). ?presentpace=1 enables it (this port's default via window.uewDefaults); ?presentwait=1
+       restores always waiting; ?presentnowait=1 skips every wait (measurement). */
+    static int pmode = -1;
+    if (pmode < 0) pmode = host_query_flag("presentnowait") ? 2 : host_query_flag("presentwait") ? 1
+                        : host_query_flag("presentpace") ? 0 : 1;
+    if (pmode == 1) sched_wait_frame(c);
+    else if (pmode == 0) {
+        static uint32_t last_tick; static int have;
+        if (have && host_frame_seq() == last_tick) sched_wait_frame(c);
+        last_tick = host_frame_seq(); have = 1;
+        host_frame_request();   /* keep the next rAF tick coming for the next decision */
+    }
     RET(0);
 }
 static void sc_get_buffer(CPU* c) { ST32(g_backbuffer + 8, com_ref_inc(g_backbuffer)); ST64(A4, g_backbuffer); RET(0); }

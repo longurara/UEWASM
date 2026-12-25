@@ -299,8 +299,12 @@ addToLibrary({
     const A = Module.uewAudio;
     if (!A) return 0;
     // a deliberate pause while the picture is frozen waiting for pipelines: keep the mixer asleep and the queued
-    // audio intact (currentTime is frozen while the context is suspended)
-    if (A.hold) return A.rate;
+    // audio intact (currentTime is frozen while the context is suspended). As soon as the context runs again the
+    // mixer wakes and refills while the worklet's queue is still there (accounting kept across the pause)
+    if (A.hold) {
+      if (A.ctx.state !== "running") return A.rate;
+      A.hold = false;
+    }
     // until the page may play sound, time still passes (games wait for sounds to end) and samples are dropped
     const live = A.ctx.state === "running" && !!A.node;
     const now = live ? A.ctx.currentTime : performance.now() / 1000;

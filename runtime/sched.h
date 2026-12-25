@@ -22,6 +22,8 @@ typedef struct GThread {
     uint64_t cpu_ns;                         /* run time since the last frame, for the hitch report */
     uint64_t acc_ns;                         /* run time over the ?perf=1 report period */
     int frame_wait;                          /* blocked until the next browser frame */
+    uint32_t wf_calls; uint64_t wf_ns;        /* ?perf=1: sched_wait_frame calls and total wait time since the last report */
+    uint64_t blk_ns;                          /* ?perf=1: time blocked in sched_block (includes the frame waits above) */
     uint64_t stack;                          /* guest stack, freed when the thread is reaped */
     int prio;                                /* audio: runs as soon as its sleep ends, ahead of the others */
     int carrier;                             /* real-thread builds: the host thread that runs it */
