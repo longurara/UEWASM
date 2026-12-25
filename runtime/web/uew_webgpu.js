@@ -208,6 +208,15 @@ ${P.shaders.get(sh)}`); break; }
     };
     // clears wait for the next pass and become its load operation; anything else runs them first
     g.pendClears = [];
+    // a later clear of the same target replaces an earlier one
+    g.pushClear = (d) => {
+      for (const pc of g.pendClears) {
+        pc.color = pc.color.filter(c => !d.color.some(n => n.view === c.view && n.slice === c.slice));
+        if (pc.depth && d.depth && pc.depth.view === d.depth.view && d.depth.dclear !== undefined && (d.depth.sclear !== undefined || !pc.depth.stencil)) pc.depth = null;
+      }
+      g.pendClears = g.pendClears.filter(pc => pc.color.length || pc.depth);
+      g.pendClears.push(d);
+    };
     g.flushClears = () => {
       for (const d of g.pendClears) {
         const colorAttachments = d.color.filter(c => c).map(c => ({ view: c.view, loadOp: "clear", storeOp: "store", clearValue: c.clear, depthSlice: c.slice >= 0 ? c.slice : undefined }));
@@ -408,6 +417,10 @@ ${P.shaders.get(sh)}`); break; }
       console.log(`[webgpu] captured frame ${g.frames}: ${cap.events.length} events, ${out.length} targets`);
     };
     g.capShaders = {};
+    g.passCache = new Map();
+    g.hitchGpu = typeof location !== "undefined" && /[?&]gpuhitch=1(&|$)/.test(location.search);
+    g.tm = (typeof location !== "undefined" && /[?&]gputime=1(&|$)/.test(location.search))
+      ? { draw: 0, ndraw: 0, pass: 0, npass: 0, clear: 0, present: 0, write: 0, nwrite: 0, frames: 0 } : null;
     g.stat = { pass: 0, reopen: 0, write: 0, writeBytes: 0, ringCopy: 0, texWrite: 0, bg: 0, draws: 0 };
     g.openPass = () => {
       g.stat.pass++;
@@ -422,6 +435,7 @@ ${P.shaders.get(sh)}`); break; }
       g.queueLimit = 8 << 20;
       console.log("[webgpu] this may be the integrated GPU: Windows Settings > System > Display > Graphics, set your browser to High performance");
     }
+    try { const pl = parseInt(new URLSearchParams(location.search).get("passlimit"), 10); if (pl > 0) { g.passLimit = pl; console.log("[webgpu] passLimit=" + pl); } } catch (_) {}
     // bit 1: 24-bit depth can be stored as 32-bit float (more precise, and readable by copies)
     return 1 | (g.features.has("depth32float-stencil8") ? 2 : 0);
   },
@@ -535,12 +549,14 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_buffer_write: function (id, offset, ptr, size) {
     const g = Module.uewg, b = g.o[id];
     if (!b) return;
+    const tm0 = g.tm ? performance.now() : 0;
     const n = Math.min((size + 3) & ~3, b.size - offset);
     if (n > 0) {
       g.queue.writeBuffer(b, offset, HEAPU8, ptr, n);
       g.stat.write++; g.stat.writeBytes += n; g.queued(n);
       if (g.stat.by) g.stat.by.set(id, [(g.stat.by.get(id) || [0])[0] + n, b.size, offset]);
     }
+    if (tm0) { g.tm.write += performance.now() - tm0; g.tm.nwrite++; }
   },
 
   uewg_buffer_copy__sig: 'viiiii',
@@ -784,27 +800,58 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     g.free.push(id);
   },
 
-  uewg_begin_pass__sig: 'vp',
-  uewg_begin_pass: function (jsonPtr) {
+  uewg_begin_pass_bin__sig: 'vp',
+  uewg_begin_pass_bin: function (ptr) {
     const g = Module.uewg;
+    const tm0 = g.tm ? performance.now() : 0;
     g.passBudget();
     g.endPass(true);
-    const d = JSON.parse(UTF8ToString(jsonPtr));
-    const colorAttachments = d.color.map(c => c ? { view: g.o[c.view], loadOp: "load", storeOp: "store", depthSlice: c.slice >= 0 ? c.slice : undefined } : null);
-    let depthStencilAttachment;
-    if (d.depth) {
-      const z = d.depth;
-      depthStencilAttachment = { view: g.o[z.view] };
-      if (z.ro & 1) depthStencilAttachment.depthReadOnly = true;
-      else Object.assign(depthStencilAttachment, { depthLoadOp: "load", depthStoreOp: "store" });
-      if (z.stencil) {
-        if (z.ro & 2) depthStencilAttachment.stencilReadOnly = true;
-        else Object.assign(depthStencilAttachment, { stencilLoadOp: "load", stencilStoreOp: "store" });
-      }
+    const I = HEAP32;
+    const o = ptr / 4, n = I[o];
+    let key = "" + n;
+    for (let k = 0; k < n * 2; k++) key += "," + I[o + 1 + k];
+    const po = o + 1 + n * 2, depthView = I[po], stencil = I[po + 1], ro = I[po + 2];
+    key += "|" + depthView + ":" + stencil + ":" + ro;
+    const cache = g.passCache || (g.passCache = new Map());
+    let ent = cache.get(key);
+    if (ent) {
+      // the descriptor is reused until one of its views is released or replaced
+      const ids = ent.ids;
+      let ok = true;
+      for (let k = 0; k < ids.length; k++) if (g.o[ids[k]] !== ent.objs[k]) { ok = false; break; }
+      if (!ok) ent = null;
     }
+    if (!ent) {
+      const colorAttachments = [], ids = [], objs = [];
+      for (let k = 0; k < n; k++) {
+        const id = I[o + 1 + k * 2], slice = I[o + 2 + k * 2];
+        if (id) {
+          const view = g.o[id];
+          colorAttachments.push({ view, loadOp: "load", storeOp: "store", depthSlice: slice >= 0 ? slice : undefined });
+          ids.push(id); objs.push(view);
+        } else colorAttachments.push(null);
+      }
+      let depthStencilAttachment;
+      if (depthView) {
+        const view = g.o[depthView];
+        depthStencilAttachment = { view };
+        if (ro & 1) depthStencilAttachment.depthReadOnly = true;
+        else Object.assign(depthStencilAttachment, { depthLoadOp: "load", depthStoreOp: "store" });
+        if (stencil) {
+          if (ro & 2) depthStencilAttachment.stencilReadOnly = true;
+          else Object.assign(depthStencilAttachment, { stencilLoadOp: "load", stencilStoreOp: "store" });
+        }
+        ids.push(depthView); objs.push(view);
+      }
+      ent = { colorAttachments, depthStencilAttachment, ids, objs };
+      if (cache.size >= 256) cache.clear();
+      cache.set(key, ent);
+    }
+    const colorAttachments = ent.colorAttachments, depthStencilAttachment = ent.depthStencilAttachment;
     // the reopen descriptor always loads; the first opening takes over matching pending clears
-    g.lastPass = { colorAttachments, depthStencilAttachment };
-    let first = g.lastPass;
+    const lp = g.lastPass || (g.lastPass = { colorAttachments: null, depthStencilAttachment: null });
+    lp.colorAttachments = colorAttachments; lp.depthStencilAttachment = depthStencilAttachment;
+    let first = lp;
     if (g.pendClears.length) {
       const ca = colorAttachments.map(a => a && { ...a }), za = depthStencilAttachment && { ...depthStencilAttachment };
       for (const pc of g.pendClears) {
@@ -827,64 +874,81 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     g.stat.pass++;
     g.pass = g.encoder().beginRenderPass(first);
     if (g.cap) g.cap.cur = { pass: g.cap.events.length, desc: g.lastPass, draws: [] };
+    if (tm0) { g.tm.pass += performance.now() - tm0; g.tm.npass++; }
   },
 
-  uewg_clear__sig: 'vpi',
-  uewg_clear: function (jsonPtr, ringUsed) {
+  uewg_clear_color__sig: 'viiddddi',
+  uewg_clear_color: function (view, slice, cr, cg, cb, ca, ringUsed) {
     const g = Module.uewg;
+    const tm0 = g.tm ? performance.now() : 0;
     g.endPass(true);
-    const d = JSON.parse(UTF8ToString(jsonPtr));
-    g.capEvent({ clear: JSON.parse(JSON.stringify(d)) });
-    for (const c of d.color) c.view = g.o[c.view];
-    if (d.depth) d.depth.view = g.o[d.depth.view];
-    // a later clear of the same target replaces an earlier one
-    for (const pc of g.pendClears) {
-      pc.color = pc.color.filter(c => !d.color.some(n => n.view === c.view && n.slice === c.slice));
-      if (pc.depth && d.depth && pc.depth.view === d.depth.view && d.depth.dclear !== undefined && (d.depth.sclear !== undefined || !pc.depth.stencil)) pc.depth = null;
+    const d = { color: [{ view: g.o[view], slice, clear: [cr, cg, cb, ca] }] };
+    if (g.cap) g.capEvent({ clear: { color: [{ view, slice, clear: [cr, cg, cb, ca] }] } });
+    g.pushClear(d);
+    if (tm0) g.tm.clear += performance.now() - tm0;
+  },
+
+  uewg_clear_depth__sig: 'viiidii',
+  uewg_clear_depth: function (view, hasSt, flags, depth, stencil, ringUsed) {
+    const g = Module.uewg;
+    const tm0 = g.tm ? performance.now() : 0;
+    g.endPass(true);
+    const z = { view: g.o[view], stencil: hasSt };
+    if (flags & 1) z.dclear = depth;
+    if ((flags & 2) && hasSt) z.sclear = stencil;
+    const d = { color: [], depth: z };
+    if (g.cap) {
+      const cz = { view, stencil: hasSt };
+      if (flags & 1) cz.dclear = depth;
+      if ((flags & 2) && hasSt) cz.sclear = stencil;
+      g.capEvent({ clear: { color: [], depth: cz } });
     }
-    g.pendClears = g.pendClears.filter(pc => pc.color.length || pc.depth);
-    g.pendClears.push(d);
+    g.pushClear(d);
+    if (tm0) g.tm.clear += performance.now() - tm0;
   },
 
   // the hottest call (thousands a frame): an inline try instead of a closure per draw
   uewg_draw__sig: 'vp',
   uewg_draw: function (p) { try {
     const g = Module.uewg;
+    const tm0 = g.tm ? performance.now() : 0;
     // a copy or dispatch since the last draw ended the pass: carry on with the same targets
     if (!g.pass && g.lastPass) { g.stat.reopen++; g.openPass(); }
     const pass = g.pass;
     if (!pass) { g.skip.nopass++; return; }
-    const I = HEAP32, F = HEAPF32;
+    const I = HEAP32, F = HEAPF32, U = HEAPU32;
     let i = p / 4;
     const pipeId = I[i++], pipe = g.o[pipeId];
     if (!pipe) { g.skip.nopipe++; return; }
     // state already set in this pass is not set again
     let st = g.pst;
-    if (!st || st.pass !== pass) {
-      st = g.pst = { pass, pipe: -1, bg: new Int32Array(4).fill(-1), off: new Uint32Array(32), nd: new Int32Array(4), vb: new Int32Array(48).fill(-2),
-        vp: new Float32Array(6).fill(NaN), sc: new Int32Array(4).fill(-1), sref: -1, bc: new Float32Array(4).fill(NaN), ib: new Int32Array(3).fill(-2) };
+    if (!st) {
+      st = g.pst = { pass: null, pipe: -1, bg: new Int32Array(4), off: new Uint32Array(32), nd: new Int32Array(4), vb: new Int32Array(48),
+        vp: new Float32Array(6), sc: new Int32Array(4), sref: -1, bc: new Float32Array(4), ib: new Int32Array(3) };
+    }
+    if (st.pass !== pass) {
+      st.pass = pass; st.pipe = -1;
+      st.bg.fill(-1); st.nd.fill(0); st.vb.fill(-2); st.vp.fill(NaN); st.sc.fill(-1); st.sref = -1; st.bc.fill(NaN); st.ib.fill(-2);
     }
     if (st.pipe !== pipeId) { pass.setPipeline(pipe); st.pipe = pipeId; }
     if (g.prof && g.prof.cur) { const c = g.prof.cur; c.draws++; c.pipes.set(pipeId, (c.pipes.get(pipeId) || 0) + 1); }
     const ngroups = I[i++];
     // a group whose object is gone would invalidate the whole frame's commands: drop just this draw
-    for (let k = 0, j = i; k < ngroups; k++) {
-      if (!g.o[I[j]]) {
-        g.skip.nobg = (g.skip.nobg || 0) + 1;
-        if ((g.nobgLogged = (g.nobgLogged || 0) + 1) <= 5) console.log(`[webgpu] draw skipped: bind group ${k} (id ${I[j]}) is missing, pipeline ${pipeId}`);
-        return;
-      }
-      j += 2 + I[j + 1];
-    }
     for (let k = 0; k < ngroups; k++) {
       const bg = I[i++], ndyn = I[i++];
+      const bound = g.o[bg];
+      if (!bound) {
+        g.skip.nobg = (g.skip.nobg || 0) + 1;
+        if ((g.nobgLogged = (g.nobgLogged || 0) + 1) <= 5) console.log(`[webgpu] draw skipped: bind group ${k} (id ${bg}) is missing, pipeline ${pipeId}`);
+        return;
+      }
       let same = st.bg[k] === bg && st.nd[k] === ndyn;
-      for (let d = 0; d < ndyn && same; d++) if (st.off[k * 8 + d] !== HEAPU32[i + d]) same = false;
+      for (let d = 0; d < ndyn && same; d++) if (st.off[k * 8 + d] !== U[i + d]) same = false;
       if (!same) {
         // offsets straight from the heap: no array per call
-        pass.setBindGroup(k, g.o[bg], HEAPU32, i, ndyn);
+        pass.setBindGroup(k, bound, U, i, ndyn);
         st.bg[k] = bg; st.nd[k] = ndyn;
-        for (let d = 0; d < ndyn && d < 8; d++) st.off[k * 8 + d] = HEAPU32[i + d];
+        for (let d = 0; d < ndyn && d < 8; d++) st.off[k * 8 + d] = U[i + d];
       }
       i += ndyn;
     }
@@ -974,6 +1038,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       }
     }
     g.draws++;
+    if (tm0) { g.tm.draw += performance.now() - tm0; g.tm.ndraw++; }
   } catch (e) { Module.uewg.fail("draw", e); } },
 
   uewg_dispatch__sig: 'vp',
@@ -1244,6 +1309,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
   uewg_present__sig: 'vii',
   uewg_present: function (view, ringUsed) {
     const g = Module.uewg;
+    const tm0 = g.tm ? performance.now() : 0;
     Module.uewPresents = (Module.uewPresents || 0) + 1;
     if (g.prof) g.prof.frameEnd();
     // long frames: what happened in them (new shaders and pipelines, file downloads)
@@ -1282,8 +1348,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     g.flush(ringUsed);
     if (g.expandTmp && g.expandTmp.length) { const tmp = g.expandTmp; g.expandTmp = []; g.queue.onSubmittedWorkDone().then(() => tmp.forEach(b => b.destroy())); }
     g.lastPass = null;
-    // GPU side of the frame: how long until the queue finished it, and what it was given
-    {
+    // GPU side of the frame (only with ?gpuhitch=1): how long until the queue finished it
+    if (g.hitchGpu) {
       const h = g.hitch, t0 = performance.now(), info = `${h.tex} textures made (${(h.texPx / 1e6).toFixed(1)} Mpx), ${(h.upBytes / 1048576).toFixed(1)} MB uploaded`;
       h.tex = 0; h.texPx = 0; h.upBytes = 0;
       g.queue.onSubmittedWorkDone().then(() => {
@@ -1307,6 +1373,14 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
         if (st.by) console.log("[webgpu] biggest writers (id: bytes/frame, buffer size, last offset): " + [...st.by].sort((a, b) => b[1][0] - a[1][0]).slice(0, 5).map(([k, v]) => `${k}: ${(v[0] / f / 1024).toFixed(0)} KiB of ${(v[1] / 1024).toFixed(0)} KiB @${v[2]}`).join(", "));
         console.log(`[webgpu] per frame: ${(st.pass / f).toFixed(1)} passes (${(st.reopen / f).toFixed(1)} reopened), ${(st.write / f).toFixed(1)} buffer writes (${(st.writeBytes / f / 1024).toFixed(0)} KiB), ${(st.ringCopy / f).toFixed(1)} ring copies, ${(st.texWrite / f).toFixed(1)} texture uploads, ${(st.bg / f).toFixed(1)} bind groups made, ${(st.draws / f).toFixed(0)} draws`);
       g.stat = { pass: 0, reopen: 0, write: 0, writeBytes: 0, ringCopy: 0, texWrite: 0, bg: 0, draws: 0, by: (Module.uewgStats || (typeof window != "undefined" && window.uewStats)) ? new Map() : null };
+    }
+    if (tm0) {
+      const tm = g.tm;
+      tm.present += performance.now() - tm0;
+      if (++tm.frames >= 600) {
+        console.log(`[gputime] avg ms/frame over 600 frames: present ${(tm.present / 600).toFixed(2)}, draw ${(tm.draw / 600).toFixed(2)} x${Math.round(tm.ndraw / 600)}, pass ${(tm.pass / 600).toFixed(2)} x${Math.round(tm.npass / 600)}, write ${(tm.write / 600).toFixed(2)} x${Math.round(tm.nwrite / 600)}`);
+        tm.present = tm.draw = tm.pass = tm.clear = tm.write = 0; tm.ndraw = tm.npass = tm.nwrite = tm.frames = 0;
+      }
     }
   },
 

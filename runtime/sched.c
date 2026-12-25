@@ -350,6 +350,15 @@ void sched_frame_report(void)
                 best->acc_ns = 0;
             }
             host_log("%s", line);
+            static int perfidle = -1;
+            if (perfidle < 0) perfidle = host_query_flag("perfidle");
+            if (perfidle) {
+                char l2[512];
+                int m = snprintf(l2, sizeof l2, "[perfidle] last frame idle ms:");
+                for (int k = 0; k < 18 && m < (int)sizeof l2 - 48; k++)
+                    if (idle_by[k]) m += snprintf(l2 + m, sizeof l2 - m, " %s %.2f", k < ncheck_names ? check_names[k].name : k == 16 ? "sleep" : "other", idle_by[k] / 1e6);
+                host_log("%s", l2);
+            }
             for (GThread* t = threads; t; t = t->next) t->acc_ns = 0;
             perf_t0 = now;
             perf_frames = perf_idle = perf_switch = 0;

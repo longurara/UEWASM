@@ -350,11 +350,19 @@ pub fn build_wasm(out: &Path, o: &Wasm, log: Log, progress: Progress) -> Res<Pat
     let backend = o.backend.as_deref().filter(|_| o.game_root.is_some()).and_then(backend);
     let envmap: serde_json::Map<String, Value> = em.env.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
     let var = |k: &str| std::env::var(k).unwrap_or_default();
+    // with 64-bit memory for at most 4 GB of guest memory, keep guest addresses 32-bit (no 64-bit mask per access);
+    // rt.h only uses UEW_MEM32ADDR in the UEW_MEM64 path, so wasm32 builds are unaffected
+    let mut extra_cflags: Vec<String> = var("UEW_EXTRA_CFLAGS").split_whitespace().map(String::from).collect();
+    let guest_early = o.mem_mb.or_else(|| std::fs::read_to_string(out.join("options.json")).ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v["mem_mb"].as_u64())).unwrap_or(3072);
+    if o.mem64 && guest_early <= 4096 {
+        extra_cflags.push("-DUEW_MEM32ADDR".into());
+    }
     let res = run_job("uewbuild", "compile", &json!({
         "out": ps(out), "runtime": ps(&runtime_dir()), "emcc": ps(&em.emcc), "opt": o.opt, "simd": o.simd, "renderer": o.renderer, "threads": o.threads,
         "env": envmap, "mem64": o.mem64, "mem64_defines": if o.mem64 { mem64_defines(out) } else { vec![] },
         // developer hooks: UEW_LTO=thin, UEW_EXTRA_CFLAGS (e.g. -DUEW_STORE_CHECK), UEW_TIMES=<file>
-        "lto": o.lto || var("UEW_LTO") == "thin", "extra_cflags": var("UEW_EXTRA_CFLAGS").split_whitespace().collect::<Vec<_>>(),
+        "lto": o.lto || var("UEW_LTO") == "thin", "extra_cflags": extra_cflags,
         "times_file": var("UEW_TIMES"), "debug_panel": o.debug_panel, "names": o.names, "wasm_opt": o.wasm_opt,
         "web_name": o.web_name, "game_files": o.game_root.is_some(), "backend_script": backend.map_or("", |b| b.0),
         "node_fs": o.node_fs, "embed": o.embed && o.game_root.is_none(), "compile_jobs": plan.compile_jobs, "budget_mb": plan.budget_mb}), log, progress)?;

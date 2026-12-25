@@ -284,8 +284,14 @@
       // PUKEY_GODDESS_SHOT_TRICK: UE 5.8 defaults to AudioMixerWasapi, whose device cache is not usable here; the
       // XAudio2 platform path (with the device-info shims in hle_gamehooks.c) opens the stream reliably.
       const cfg = "/game/Users/Player/AppData/Local/PUKEY_GODDESS_SHOT_TRICK/Saved/Config/Windows/";
-      F.addVirtual(cfg + "Engine.ini",
-        "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n");
+      let eng = "[ConsoleVariables]\nau.AudioMixerModuleName=AudioMixerXAudio2\nau.UseThreadedDeviceSwap=0\nau.DisableDeviceSwap=1\n[Audio]\nAudioMixerModuleName=AudioMixerXAudio2\n";
+      // ?cvars=r.ShadowQuality=0,r.PostProcessAAQuality=0 : extra UE console variables (Engine.ini [SystemSettings])
+      const cvars = q.get("cvars");
+      if (cvars) {
+        const list = cvars.split(/[,;]/).map(s => s.trim()).filter(Boolean);
+        if (list.length) eng += "[SystemSettings]\n" + list.join("\n") + "\n";
+      }
+      F.addVirtual(cfg + "Engine.ini", eng);
       // ?lowq=1 / lowq=med: force low or medium scalability (faster on weak GPUs; shadows stay at medium as UE expects)
       if (q.get("lowq")) {
         const lv = q.get("lowq") === "med" ? 1 : 0;

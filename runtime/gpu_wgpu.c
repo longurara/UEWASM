@@ -68,8 +68,9 @@ int uewg_bindgroup_create(int layout, int group, const char* json);
 int uewg_bindgroup_bin(int layout, int group, const void* ents, int n);
 void uewg_release(int id);
 void uewg_retire(int id);
-void uewg_begin_pass(const char* json);
-void uewg_clear(const char* json, int ring_used);
+void uewg_begin_pass_bin(const int32_t* p);
+void uewg_clear_color(int view, int slice, double r, double g, double b, double a, int ring_used);
+void uewg_clear_depth(int view, int stencil, int flags, double dclear, int sclear, int ring_used);
 void uewg_draw(const int32_t* p);
 void uewg_dispatch(const int32_t* p);
 void uewg_copy_texture(int src, int smip, int slayer, int sx, int sy, int sz, int dst, int dmip, int dlayer, int dx, int dy, int dz, int w, int h, int d);
@@ -276,7 +277,7 @@ typedef struct WView {
 
 /* the resources a draw bound last time with this shader, and the bind group they made */
 #define MEMO_RES 32
-typedef struct Memo { int valid, layout, group, bg; uint32_t pass_gen, bg_epoch; int n; void* refs[160]; struct WTex* bufs[MEMO_RES]; int nbufs; } Memo;
+typedef struct Memo { int valid, layout, group, bg; uint32_t pass_gen, bg_serial; int n; void* refs[160]; struct WTex* bufs[MEMO_RES]; int nbufs; } Memo;
 
 typedef struct Variant {
     struct Variant* next;
@@ -1417,7 +1418,13 @@ static int merged_buffer(GpuCtx* c, Variant* v, int stage, uint32_t* total)
 
 /* ---- bind groups ---- */
 
-typedef struct BgEnt { struct BgEnt* next; uint64_t h; uint64_t bloom[4]; int id; int nids; int ids[]; } BgEnt;
+typedef struct BgEnt { struct BgEnt* next; uint64_t h; uint64_t bloom[4]; uint32_t serial; int id; int nids; int ids[]; } BgEnt;
+/* per-id serial of the cached bind group holding that id (0 = none): lets RCache/Memo survive bg_epoch changes */
+#define BG_SER_MAX 65536
+static uint32_t bg_ser_tab[BG_SER_MAX], bg_ser_next = 1;
+static inline uint32_t bg_ser_get(int id) { return (unsigned)id < BG_SER_MAX ? bg_ser_tab[id] : 0; }
+static inline uint32_t bg_ser_new(int id) { bg_ser_next++; if (!bg_ser_next) bg_ser_next = 1; if ((unsigned)id < BG_SER_MAX) bg_ser_tab[id] = bg_ser_next; return bg_ser_next; }
+static inline void bg_ser_clear(int id) { if ((unsigned)id < BG_SER_MAX) bg_ser_tab[id] = 0; }
 /* a 256-bit filter of the ids a group names: the sweep only searches groups whose filter meets the dead ids' */
 static inline void bloom_add(uint64_t* b, int id) { uint32_t k = (uint32_t)id * 0x9E3779B1u >> 24; b[k >> 6] |= 1ull << (k & 63); }
 /* ids of resources and views destroyed this frame: groups naming them can never be used again and are freed after the frame,
@@ -1435,7 +1442,7 @@ static void bg_clear(void)
 {
     bg_epoch++;
     for (int i = 0; i < 4096; i++)
-        while (bg_cache[i]) { BgEnt* e = bg_cache[i]; bg_cache[i] = e->next; uewg_release(e->id); free(e); }
+        while (bg_cache[i]) { BgEnt* e = bg_cache[i]; bg_cache[i] = e->next; bg_ser_clear(e->id); uewg_release(e->id); free(e); }
     bg_count = 0;
 }
 
@@ -1453,12 +1460,10 @@ static void bg_sweep(void)
             if (!((e->bloom[0] & dead[0]) | (e->bloom[1] & dead[1]) | (e->bloom[2] & dead[2]) | (e->bloom[3] & dead[3]))) { pe = &e->next; continue; }
             int hit = 0;
             for (int k = 0; k < e->nids && !hit; k++) hit = bsearch(&e->ids[k], dead_ids, (size_t)ndead, sizeof *dead_ids, cmp_int) != NULL;
-            if (hit) { *pe = e->next; uewg_release(e->id); free(e); bg_count--; freed++; }
+            if (hit) { *pe = e->next; bg_ser_clear(e->id); uewg_release(e->id); free(e); bg_count--; freed++; }
             else pe = &e->next;
         }
     ndead = 0;
-    /* memos may name the freed groups */
-    if (freed) bg_epoch++;
 }
 
 /* a view read while the same subresources are a render target; other mips or layers of it are fine */
@@ -1506,7 +1511,7 @@ static void ent_json(Buf* b, const Ent* e, int n)
 
 /* resource groups by what is bound (views, samplers, which views clash with the targets), kept across passes and frames
    until a view or resource is freed (bg_epoch) */
-typedef struct RCache { uint64_t h; Variant* v; uint32_t epoch; int bg, nbufs; struct WTex* bufs[MEMO_RES]; } RCache;
+typedef struct RCache { uint64_t h; Variant* v; uint32_t serial; int bg, nbufs; struct WTex* bufs[MEMO_RES]; } RCache;
 static RCache rcache[8192];
 
 static int res_group_ex(GpuCtx* c, Program* p, Variant* v, int stage, int group, const char* extra)
@@ -1524,7 +1529,8 @@ static int res_group_ex(GpuCtx* c, Program* p, Variant* v, int stage, int group,
         refs[nr++] = vw;
     }
     for (int k = 0; k < v->nsamp && memo_ok; k++) refs[nr++] = c->samp[stage][v->samp_ix[k]];
-    if (memo_ok && mo->valid && mo->layout == p->layout && mo->group == group && mo->pass_gen == pass_gen && mo->bg_epoch == bg_epoch &&
+    if (memo_ok && mo->valid && mo->layout == p->layout && mo->group == group && mo->pass_gen == pass_gen &&
+        mo->bg_serial && mo->bg_serial == bg_ser_get(mo->bg) &&
         mo->n == nr && !memcmp(mo->refs, refs, sizeof *refs * (size_t)nr)) {
         for (int i = 0; i < mo->nbufs; i++) mo->bufs[i]->used = g_serial;
         st_bg_memo++;
@@ -1535,16 +1541,16 @@ static int res_group_ex(GpuCtx* c, Program* p, Variant* v, int stage, int group,
     if (memo_ok) {
         uint32_t clash[5] = { 0 };
         for (int k = 0; k < v->nsrv; k++) if (refs[k] && conflicts((GpuView*)refs[k])) clash[k >> 5] |= 1u << (k & 31);
-        uint64_t seed = fnv(clash, sizeof clash, (uint64_t)(uintptr_t)v * 0x9E3779B97F4A7C15ull ^ ((uint64_t)p->layout << 40) ^ ((uint64_t)group << 32) ^ bg_epoch);
+        uint64_t seed = fnv(clash, sizeof clash, (uint64_t)(uintptr_t)v * 0x9E3779B97F4A7C15ull ^ ((uint64_t)p->layout << 40) ^ ((uint64_t)group << 32));
         rh = fnv(refs, sizeof *refs * (size_t)nr, seed) | 1;
         rc = &rcache[rh & 8191];
-        if (!dbg_flag("norescache", &no_rcache) && rc->h == rh && rc->v == v && rc->epoch == bg_epoch) {
+        if (!dbg_flag("norescache", &no_rcache) && rc->h == rh && rc->v == v && rc->serial && rc->serial == bg_ser_get(rc->bg)) {
             for (int i = 0; i < rc->nbufs; i++) rc->bufs[i]->used = g_serial;
-            mo->valid = 1; mo->layout = p->layout; mo->group = group; mo->pass_gen = pass_gen; mo->bg_epoch = bg_epoch; mo->n = nr;
+            mo->valid = 1; mo->layout = p->layout; mo->group = group; mo->pass_gen = pass_gen; mo->n = nr;
             memcpy(mo->refs, refs, sizeof *refs * (size_t)nr);
             mo->nbufs = rc->nbufs;
             memcpy(mo->bufs, rc->bufs, sizeof *rc->bufs * (size_t)rc->nbufs);
-            mo->bg = rc->bg;
+            mo->bg = rc->bg; mo->bg_serial = rc->serial;
             st_bg_rc++;
             return rc->bg;
         }
@@ -1672,8 +1678,8 @@ static int res_group_ex(GpuCtx* c, Program* p, Variant* v, int stage, int group,
             mo->bufs[mo->nbufs++] = T(vw->res);
         }
     }
-#define RC_PUT(id) do { if (rc && mo->valid) { rc->h = rh; rc->v = v; rc->epoch = bg_epoch; rc->bg = (id); rc->nbufs = mo->nbufs; memcpy(rc->bufs, mo->bufs, sizeof *mo->bufs * (size_t)mo->nbufs); } } while (0)
-    if (found) { st_bg_hash++; if (memo_ok && mo->valid) { mo->bg = found; mo->bg_epoch = bg_epoch; } RC_PUT(found); return found; }
+#define RC_PUT(id) do { if (rc && mo->valid) { rc->h = rh; rc->v = v; rc->bg = (id); rc->serial = bg_ser_get(id); rc->nbufs = mo->nbufs; memcpy(rc->bufs, mo->bufs, sizeof *mo->bufs * (size_t)mo->nbufs); } } while (0)
+    if (found) { st_bg_hash++; if (memo_ok && mo->valid) { mo->bg = found; mo->bg_serial = bg_ser_get(found); } RC_PUT(found); return found; }
     st_bg_new++;
     { static int dbg = -1, said; static uint64_t first; if (dbg < 0) dbg = host_query_flag("bgdebug");
       if (!first) first = host_ticks_ns();
@@ -1693,10 +1699,11 @@ static int res_group_ex(GpuCtx* c, Program* p, Variant* v, int stage, int group,
     }
     _Static_assert(sizeof(Ent) == 7 * sizeof(int), "Ent is read as 7 ints by uewg_bindgroup_bin");
     e->id = uewg_bindgroup_bin(p->layout, group, ents, n);
+    e->serial = bg_ser_new(e->id);
     e->next = *slot;
     *slot = e;
     bg_count++;
-    if (memo_ok && mo->valid) { mo->bg = e->id; mo->bg_epoch = bg_epoch; }
+    if (memo_ok && mo->valid) { mo->bg = e->id; mo->bg_serial = e->serial; }
     RC_PUT(e->id);
 #undef RC_PUT
     return e->id;
@@ -1839,24 +1846,25 @@ static void ensure_pass(GpuCtx* c, uint32_t* w, uint32_t* h)
     memcpy(pass_rt, c->rtv, sizeof pass_rt);
     pass_gen++;
     pass_ds = c->dsv;
-    breset(&jb);
-    bp(&jb, "{\"color\":[");
-    int last = -1;
-    for (int i = 0; i < 8; i++) if (c->rtv[i] && V(c->rtv[i]) && V(c->rtv[i])->rt_view) last = i;
-    for (int i = 0; i <= last; i++) {
-        WView* vw = c->rtv[i] ? V(c->rtv[i]) : NULL;
-        if (vw && vw->rt_view) bp(&jb, "%s{\"view\":%d,\"slice\":%d}", i ? "," : "", vw->rt_view, vw->slice);
-        else bp(&jb, "%snull", i ? "," : "");
+    {
+        static int32_t pb[32];
+        int o = 1, ncol = 0, last = -1;
+        for (int i = 0; i < 8; i++) if (c->rtv[i] && V(c->rtv[i]) && V(c->rtv[i])->rt_view) last = i;
+        for (int i = 0; i <= last; i++) {
+            WView* vw = c->rtv[i] ? V(c->rtv[i]) : NULL;
+            if (vw && vw->rt_view) { pb[o++] = vw->rt_view; pb[o++] = vw->slice; }
+            else { pb[o++] = 0; pb[o++] = -1; }
+            ncol++;
+        }
+        if (none && null_view) { pb[o++] = null_view; pb[o++] = -1; ncol++; }
+        pb[0] = ncol;
+        WView* dv = c->dsv ? V(c->dsv) : NULL;
+        if (dv && dv->rt_view) {
+            WTex* t = T(c->dsv->res);
+            pb[o++] = dv->rt_view; pb[o++] = t && (t->fmt.flags & FF_STENCIL) ? 1 : 0; pb[o++] = dv->read_only;
+        } else { pb[o++] = 0; pb[o++] = 0; pb[o++] = 0; }
+        uewg_begin_pass_bin(pb);
     }
-    if (none && null_view) bp(&jb, "{\"view\":%d,\"slice\":-1}", null_view);
-    bp(&jb, "]");
-    WView* dv = c->dsv ? V(c->dsv) : NULL;
-    if (dv && dv->rt_view) {
-        WTex* t = T(c->dsv->res);
-        bp(&jb, ",\"depth\":{\"view\":%d,\"stencil\":%d,\"ro\":%d}", dv->rt_view, t && (t->fmt.flags & FF_STENCIL) ? 1 : 0, dv->read_only);
-    }
-    bp(&jb, "}");
-    uewg_begin_pass(jb.p);
     pass_open = 1;
 }
 
@@ -1866,9 +1874,7 @@ static void clear_rtv(GpuView* v, const float* rgba)
 {
     WView* w = V(v);
     if (!g_ok || !w || !w->rt_view) return;
-    breset(&jb);
-    bp(&jb, "{\"color\":[{\"view\":%d,\"slice\":%d,\"clear\":[%g,%g,%g,%g]}]}", w->rt_view, w->slice, rgba[0], rgba[1], rgba[2], rgba[3]);
-    uewg_clear(jb.p, (int)ring_used);
+    uewg_clear_color(w->rt_view, w->slice, rgba[0], rgba[1], rgba[2], rgba[3], (int)ring_used);
     PASS_BREAK();
 }
 
@@ -1878,12 +1884,7 @@ static void clear_dsv(GpuView* v, uint32_t flags, float depth, uint8_t stencil)
     if (!g_ok || !w || !w->rt_view) return;
     WTex* t = T(v->res);
     int has_st = t && (t->fmt.flags & FF_STENCIL);
-    breset(&jb);
-    bp(&jb, "{\"color\":[],\"depth\":{\"view\":%d,\"stencil\":%d", w->rt_view, has_st);
-    if (flags & 1) bp(&jb, ",\"dclear\":%g", depth);
-    if ((flags & 2) && has_st) bp(&jb, ",\"sclear\":%u", stencil);
-    bp(&jb, "}}");
-    uewg_clear(jb.p, (int)ring_used);
+    uewg_clear_depth(w->rt_view, has_st, (int)flags, depth, stencil, (int)ring_used);
     PASS_BREAK();
 }
 
@@ -2628,6 +2629,20 @@ static void sync_lazy(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_ve
     }
 }
 
+typedef struct DrawKey {
+    GpuShader *vs, *ps;
+    uint32_t vdm[8], dm[8];
+    GpuLayout* layout;
+    GpuState *blend, *depth, *raster;
+    GpuView* rtv[8];
+    GpuRes* rtres[8];
+    uint32_t rtfmt[8], rtview[8];
+    GpuView* dsv;
+    GpuRes* dsres;
+    uint32_t dsfmt, dsro, dsview, stride[16], sample_mask, topology, strip32, vbf, pbf;
+} DrawKey;
+typedef struct Dmemo { int valid; uint64_t h; DrawKey dk; Variant *vs, *ps; Program* p; int pipe; } Dmemo;
+static Dmemo dmemot[64];
 static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex, uint32_t instances, uint32_t first_instance, int indexed)
 {
     if (!g_ok || !c->sh[SH_VS] || c->sh[SH_HS] || c->sh[SH_DS] || !count || !instances) DROP(0);
@@ -2639,20 +2654,8 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
     uint32_t dm[8] = { 0 }, vdm[8];
     depth_mask(c, SH_VS, vdm);
     if (c->sh[SH_PS]) depth_mask(c, SH_PS, dm);
-    /* everything the variants, program and pipeline depend on; most draws repeat the previous draw's */
-    static struct DrawKey {
-        GpuShader *vs, *ps;
-        uint32_t vdm[8], dm[8];
-        GpuLayout* layout;
-        GpuState *blend, *depth, *raster;
-        GpuView* rtv[8];
-        GpuRes* rtres[8];
-        uint32_t rtfmt[8], rtview[8];
-        GpuView* dsv;
-        GpuRes* dsres;
-        uint32_t dsfmt, dsro, dsview, stride[16], sample_mask, topology, strip32, vbf, pbf;
-    } dk, last_dk;
-    static struct { int valid; Variant *vs, *ps; Program* p; int pipe; } dmemo;
+    /* everything the variants, program and pipeline depend on; draws often repeat a few recent states */
+    DrawKey dk;
     memset(&dk, 0, sizeof dk);
     dk.vs = c->sh[SH_VS]; dk.ps = c->sh[SH_PS];
     memcpy(dk.vdm, vdm, 32); memcpy(dk.dm, dm, 32);
@@ -2674,11 +2677,12 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
     Program* p;
     int pipe;
     uint32_t w, h;
-    if (!dbg_flag("nodrawmemo", &no_dmemo) && dmemo.valid && !memcmp(&dk, &last_dk, sizeof dk)) {
-        vs = dmemo.vs; ps = dmemo.ps; p = dmemo.p; pipe = dmemo.pipe;
+    uint64_t dkh = fnv(&dk, sizeof dk, 0x9E3779B97F4A7C15ull);
+    Dmemo* de = &dmemot[dkh & 63];
+    if (!dbg_flag("nodrawmemo", &no_dmemo) && de->valid && de->h == dkh && !memcmp(&de->dk, &dk, sizeof dk)) {
+        vs = de->vs; ps = de->ps; p = de->p; pipe = de->pipe;
         ensure_pass(c, &w, &h);
     } else {
-        dmemo.valid = 0;
         cur_bfmt = vbfmt;
         vs = variant(c->sh[SH_VS], vdm, NULL, NULL);
         if (!vs) DROP(2);
@@ -2704,8 +2708,7 @@ static void draw(GpuCtx* c, uint32_t count, uint32_t first, int32_t base_vertex,
         pipe = render_pipeline(c, p, &k);
         if (!pipe) DROP(4);
         wait_pipe(pipe);
-        last_dk = dk;
-        dmemo.valid = 1; dmemo.vs = vs; dmemo.ps = ps; dmemo.p = p; dmemo.pipe = pipe;
+        de->valid = 1; de->h = dkh; de->dk = dk; de->vs = vs; de->ps = ps; de->p = p; de->pipe = pipe;
     }
     int n = 0;
     pk[n++] = pipe;
@@ -3033,9 +3036,7 @@ static void clear_uav(GpuView* v, const uint32_t* val, int is_float)
         int id = make_view(v, w, v->res->type == RES_TEX3D ? "3d" : "2d", 1);
         w->layer = sl; w->layers = sls;
         if (!id) return;
-        breset(&jb);
-        bp(&jb, "{\"color\":[{\"view\":%d,\"slice\":%d,\"clear\":[%.9g,%.9g,%.9g,%.9g]}]}", id, v->res->type == RES_TEX3D ? (int)L : -1, rgba[0], rgba[1], rgba[2], rgba[3]);
-        uewg_clear(jb.p, (int)ring_used);
+        uewg_clear_color(id, v->res->type == RES_TEX3D ? (int)L : -1, rgba[0], rgba[1], rgba[2], rgba[3], (int)ring_used);
         if (ntemp_views < 4096) temp_views[ntemp_views++] = id;
     }
     t->used = g_serial;
@@ -3068,10 +3069,10 @@ static void view_destroy(GpuView* v)
 static void forget(void)
 {
     PASS_BREAK();
+    bg_sweep();
     memset(pass_rt, 0, sizeof pass_rt);
     pass_ds = NULL;
     pass_gen++;
-    bg_epoch++;
 }
 
 /* D3D timestamps from when the GPU finished the work submitted before them: the gap between two is the GPU time of the

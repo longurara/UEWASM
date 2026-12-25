@@ -59,7 +59,13 @@ extern uint64_t MEM_SIZE;
    (UEW_G32, set by the build) always wraps at 4 GB: its lifted code leaves address sums like esp+4 or eax-4 (added as
    0xFFFFFFFC) to that wrap */
 #if defined(UEW_MEM64) && !defined(UEW_G32)
+#ifdef UEW_MEM32ADDR
+/* guest memory fits in 4 GB: keep guest addresses 32-bit (they wrap like the wasm32 builds) so lifted code does not
+   need a 64-bit mask on every access */
+#define GA(a) ((uint32_t)(a))
+#else
 #define GA(a) ((uint64_t)(a) & 0xFFFFFFFFFull)
+#endif
 #else
 #define GA(a) ((uint32_t)(a))
 #endif
