@@ -377,13 +377,14 @@ ${P.shaders.get(sh)}`); break; }
       const px = [];
       for (const r of cap.px) {
         await r.buf.mapAsync(GPUMapMode.READ);
-        const dv = new DataView(r.buf.getMappedRange());
+        const ab = r.buf.getMappedRange(), dv = new DataView(ab), u8 = new Uint8Array(ab);
         const h2f = (u) => { const e = (u >> 10) & 31, m = u & 1023, sg = u & 32768 ? -1 : 1; return e === 0 ? sg * m * 5.96e-8 : e === 31 ? NaN : sg * (1 + m / 1024) * Math.pow(2, e - 15); };
-        for (const [x, y] of window.uewCapturePixels) {
-          if (x >= r.w || y >= r.h) continue;
-          const o = y * r.bpr + x * r.bpp;
-          const val = r.kind === "z" ? [dv.getFloat32(o, true)] : [0, 2, 4, 6].map(k => +h2f(dv.getUint16(o + k, true)).toPrecision(5));
-          px.push({ kind: r.kind, x, y, pass: r.pass, draw: r.draw, ps: r.ps, vs: r.vs, n: r.n, first: r.first, val });
+        {
+          const o = 0;
+          const val = r.kind === "z" ? [dv.getFloat32(o, true)] : r.kind === "u" ? (() => { const u = dv.getUint32(o, true); return [((u & 1023) / 1023).toFixed(4), (((u >>> 10) & 1023) / 1023).toFixed(4), (((u >>> 20) & 1023) / 1023).toFixed(4), ((u >>> 30) / 3).toFixed(4)]; })()
+            : r.kind === "b" ? [u8[2] / 255, u8[1] / 255, u8[0] / 255, u8[3] / 255].map(x => x.toFixed(4)) : r.kind === "r" ? [u8[0] / 255, u8[1] / 255, u8[2] / 255, u8[3] / 255].map(x => x.toFixed(4))
+            : [0, 2, 4, 6].map(k => +h2f(dv.getUint16(o + k, true)).toPrecision(5));
+          px.push({ kind: r.kind, x: r.x, y: r.y, pass: r.pass, draw: r.draw, ps: r.ps, vs: r.vs, n: r.n, first: r.first, val });
         }
         r.buf.unmap(); r.buf.destroy();
       }
@@ -906,7 +907,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
         const bg = g.o[I[j]], nd = I[j + 1];
         groups.push(bg && bg.__r);
         // constant buffer contents straight from the ring (first draws of a pass only)
-        if (bg && bg.__sz && (g.cap.cur.draws.length < 8 || count === window.uewCaptureBufCount)) {
+        if (bg && bg.__sz && (window.uewCaptureAllCbs || g.cap.cur.draws.length < 8 || count === window.uewCaptureBufCount)) {
           let d = 0;
           for (const [b, off, size] of bg.__sz) {
             const o = off >= 0 ? off : HEAPU32[j + 2 + d++];
@@ -917,19 +918,23 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       }
       g.cap.cur.draws.push({ vs: pd.vs, ps: pd.ps, count, instances, indexed, first, baseVertex, topo: pd.primitive && pd.primitive.topology, targets: pd.targets, depth: pd.depth, buffers: pd.buffers, prim: pd.primitive, vp: Array.from(st.vp), sc: Array.from(st.sc), sref, res: groups, cbs, firstInstance, vbs: Array.from({ length: 16 }, (_, k) => [k, st.vb[k * 3], st.vb[k * 3 + 1]]).filter(v => v[1] > 0) });
       // debug: window.uewCapturePixels = [[x, y], ...] samples depth and colour target 0 there after every draw
-      if (window.uewCapturePixels && g.cap.px.length < 400) {
+      if (window.uewCapturePixels && g.cap.px.length < 4000) {
         pass.end();
         const enc = g.encoder(), atts = [];
-        const z = g.lastPass.depthStencilAttachment, zt = z && z.view.__tex;
-        if (zt && zt.format === "depth32float-stencil8") atts.push(["z", zt, "depth-only", 4]);
         const c0 = g.lastPass.colorAttachments[0], ct = c0 && c0.view.__tex;
-        if (ct && ct.format === "rgba16float" && ct.dimension === "2d") atts.push(["c", ct, "all", 8]);
-        for (const [kind, t, aspect, bpp] of atts) {
-          // depth can only be copied whole
-          const bpr = (t.width * bpp + 255) & ~255;
-          const buf = g.device.createBuffer({ size: bpr * t.height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-          enc.copyTextureToBuffer({ texture: t, aspect }, { buffer: buf, bytesPerRow: bpr, rowsPerImage: t.height }, [t.width, t.height, 1]);
-          g.cap.px.push({ buf, kind, bpr, bpp, w: t.width, h: t.height, pass: g.cap.cur.pass, draw: g.cap.cur.draws.length - 1, ps: pd.ps, vs: pd.vs, n: count, first });
+        const wantFmt = window.uewCapturePixelsFmt || "rgba16float";
+        const fmt = ct && ct.format;
+        if (ct && ct.dimension === "2d" && (Array.isArray(wantFmt) ? wantFmt.includes(fmt) : wantFmt === fmt)) {
+          if (fmt === "rgba16float") atts.push(["c", ct, "all", 8]);
+          else if (fmt === "rgb10a2unorm") atts.push(["u", ct, "all", 4]);
+          else if (fmt === "rgba8unorm" || fmt === "rgba8unorm-srgb" || fmt === "bgra8unorm" || fmt === "bgra8unorm-srgb") atts.push([fmt.startsWith("bgra") ? "b" : "r", ct, "all", 4]);
+        }
+        // one 1x1 readback per (target, sampled pixel): tiny buffers, so every draw of a frame can be sampled
+        for (const [kind, t, aspect, bpp] of atts) for (const [px_, py_] of window.uewCapturePixels) {
+          if (px_ < 0 || py_ < 0 || px_ >= t.width || py_ >= t.height) continue;
+          const buf = g.device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+          enc.copyTextureToBuffer({ texture: t, aspect, origin: [px_, py_, 0] }, { buffer: buf, bytesPerRow: 256, rowsPerImage: 1 }, [1, 1, 1]);
+          g.cap.px.push({ buf, kind, bpr: 256, bpp, x: px_, y: py_, pass: g.cap.cur.pass, draw: g.cap.cur.draws.length - 1, ps: pd.ps, vs: pd.vs, n: count, first });
         }
         g.pass = g.encoder().beginRenderPass(g.lastPass);
       }
