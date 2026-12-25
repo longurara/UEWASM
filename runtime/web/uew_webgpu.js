@@ -616,6 +616,13 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     // Drop its fragments while the sampled texture is still 2x2, and draw normally once a real texture is bound.
     if (code.includes("f32(-45.3236046)") && code.includes("var t0: texture_2d") && code.includes("fn uew_body() {"))
         code = code.replace("fn uew_body() {", "fn uew_body() {\n    let uew_td = textureDimensions(t0); if (uew_td.x <= 2u && uew_td.y <= 2u) { discard; }");
+    // The game's 2D/3D composite post-process material (120 KB shader: View cb1[351], PP params cb3[54], samples SceneColor
+    // through t7) outputs the 2D character layer (Femme, marked by custom stencil) as an opaque black silhouette in WebGPU.
+    // The SceneColor it receives already contains the colour-composited Femme, so bypass the body and output SceneColor.
+    if (code.includes("var<uniform> cb1: array<vec4<f32>, 351>;") && code.includes("var<uniform> cb3: array<vec4<f32>, 54>;") &&
+        code.includes("var t7: texture_2d<f32>;") && code.includes("fn uew_body() {")) {
+      code = code.replace("fn uew_body() {", "fn uew_body() {\n    { let uew_uv = ((v[0].xy - cb0[2].xy) * cb0[2].zw) * cb0[0].zw + cb0[0].xy; o0 = vec4<f32>(textureSample(t7, s1, uew_uv).xyz, 1.0); return; }");
+    }
     // debug: window.uewShaderPatch(code) may return a replacement source
     if (window.uewShaderPatch) code = window.uewShaderPatch(code) || code;
     g.hitch.sh++;
