@@ -1,7 +1,7 @@
 <script>
-  // Hard requirements checked before game.js is even requested (otherwise an unsupported phone downloads ~600 MB and
-  // then shows a black screen): WebAssembly Memory64 (the main build keeps >4 GB in wasm memory; the lite wasm32 build
-  // sets window.uewMem32 and skips this check) and WebGPU.
+  // Hard requirements checked before game.js is even requested (otherwise an unsupported device downloads the wasm
+  // and then shows a black screen): WebAssembly Memory64 (only builds without window.uewMem32; the wasm32 build sets
+  // it and skips this check) and WebGPU.
   (function () {
     var ua = navigator.userAgent || "";
     var ios = /iPad|iPhone|iPod/i.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
@@ -13,25 +13,24 @@
     window.uewMem64Ok = mem64;
     window.uewEnvOk = mem64 && gpu;
     if (window.uewEnvOk) return;
-    var lite = "[redacted-url]";
     var title, detail;
     if (!mem64 && ios) {
-      title = "iOS 27.3 or newer is required for the main build on iPhone/iPad";
-      detail = "The main build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory, so there is no 32-bit version of it.\n" +
-        "Safari on iOS only supports Memory64 from iOS 27.3 (14 Dec 2026); this device is on an older iOS, so the main build cannot be loaded.\n\n" +
-        (gpu ? "You can try the lite wasm32 build instead (no Memory64 needed, same game data):\n" + lite
-             : "The lite wasm32 build still needs WebGPU, which means iOS 26 or newer. Update iOS, or play on a PC / Chrome on Android 133+.");
+      title = "iOS 27.3 or newer is required on iPhone/iPad";
+      detail = "This build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory.\n" +
+        "Safari on iOS only supports Memory64 from iOS 27.3 (14 Dec 2026); this device is on an older iOS, so the game cannot be loaded here.\n\n" +
+        (gpu ? "Update iOS to 27.3 or newer, or play on a PC / Chrome on Android."
+             : "WebGPU (iOS 26 or newer) is also required. Update iOS, or play on a PC / Chrome on Android.");
     } else if (!mem64 && android) {
-      title = "Chrome 133 or newer is required on Android for the main build";
-      detail = "The main build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory, so there is no 32-bit version of it.\n" +
-        "Update Chrome from Google Play to 133+, or try the lite wasm32 build (needs plenty of RAM, 8 GB or more recommended):\n" + lite;
+      title = "Chrome 133 or newer is required on Android";
+      detail = "This build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory.\n" +
+        "Update Chrome from Google Play to 133 or newer.";
     } else if (!mem64) {
       title = "This browser does not support WebAssembly Memory64 (64-bit)";
-      detail = "The main build needs WebAssembly Memory64 (there is no 32-bit version of it because it needs more than 4 GB of memory).\n" +
-        "Use Chrome/Edge 133+, Firefox 134+ or Safari 27.3+ (iOS 27.3+; Android Chrome 133+), or try the lite wasm32 build:\n" + lite;
+      detail = "This build needs WebAssembly Memory64.\n" +
+        "Use Chrome/Edge 133+, Firefox 134+ or Safari 27.3+ (iOS 27.3+; Android Chrome 133+).";
     } else if (!gpu && ios) {
       title = "iOS 26 or newer (WebGPU) is required on iPhone/iPad";
-      detail = "Safari on iOS only supports WebGPU from iOS 26. Both the main and the lite builds need WebGPU; update iOS/Safari, or play on a PC / Chrome on Android.";
+      detail = "Safari on iOS only supports WebGPU from iOS 26. Update iOS/Safari, or play on a PC / Chrome on Android.";
     } else {
       title = "This browser does not support WebGPU";
       detail = "The game needs WebGPU for 3D rendering.\nUse Chrome/Edge 113+ (Chrome on Android also needs WebGPU), Firefox 141+ or Safari 26+ (macOS 26 / iOS 26 or newer).";

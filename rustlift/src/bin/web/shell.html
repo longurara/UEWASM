@@ -63,7 +63,7 @@
 </script>
 <div id="status">Loading…</div>
 <div id="fps"></div>
-<div id="err"><div class="box"><h2 id="errtitle"></h2><pre id="errmsg"></pre><a id="errlink" target="_blank" rel="noopener" style="display:none"></a><small>Save the message above and report it (include your device model and iOS / browser version).</small></div></div>
+<div id="err"><div class="box"><h2 id="errtitle"></h2><pre id="errmsg"></pre><small>Save the message above and report it (include your device model and iOS / browser version).</small></div></div>
 <script>
   // full-screen readable error (the tiny status line is easy to miss on a phone, where it just looks like a black page)
   window.uewError = function (title, detail) {
@@ -71,12 +71,6 @@
       document.getElementById("status").textContent = "";
       document.getElementById("errtitle").textContent = title || "Error";
       document.getElementById("errmsg").textContent = detail || "";
-      var lm = String(detail || "").match(/https?:\/\/[^\s]+/);
-      var a = document.getElementById("errlink");
-      if (a) {
-        if (lm && /lite/i.test(lm[0])) { a.href = lm[0]; a.textContent = "Open the lite (wasm32) build →"; a.style.display = "inline-block"; }
-        else a.style.display = "none";
-      }
       document.getElementById("err").classList.add("on");
       console.error("[error] " + title + (detail ? ": " + detail : ""));
     } catch (_) {}

@@ -539,6 +539,18 @@
     }
     F.updateFullBtn();
     if (F.fullWanted) F.startPreload();
+    // the pill is only a loading-time status / download button: once the game has presented its first frames,
+    // hide it (if a download is still running, keep it visible until it finishes, then hide)
+    if (!F.fullWatch) {
+      F.fullWatch = setInterval(() => {
+        if (F.fullState === "busy") return;
+        if (((Module.uewPresents | 0) > 0) || F.fullHidden) {
+          clearInterval(F.fullWatch); F.fullWatch = null;
+          F.fullHidden = true;
+          if (F.fullBtn) F.fullBtn.style.display = "none";
+        }
+      }, 250);
+    }
   };
 
   F.boot = () => {
