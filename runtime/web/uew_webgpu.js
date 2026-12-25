@@ -7,12 +7,12 @@ const UEWG = {
   uewg_init__sig: 'iiipi',
   uewg_init: async function (canvasW, canvasH, ringPtr, ringSize) {
     if (!navigator.gpu) {
-      uewgFatal("Trình duyệt chưa hỗ trợ WebGPU", "Game cần WebGPU để vẽ 3D.\nDùng Chrome/Edge 113+ (Android cũng cần Chrome có WebGPU), Firefox 141+ hoặc Safari 26+ (macOS 26 / iOS 26 trở lên).\n\nUA: " + (navigator.userAgent || ""));
+      uewgFatal("This browser does not support WebGPU", "The game needs WebGPU for 3D rendering.\nUse Chrome/Edge 113+ (Chrome on Android also needs WebGPU), Firefox 141+ or Safari 26+ (macOS 26 / iOS 26 or newer).\n\nUA: " + (navigator.userAgent || ""));
       return 0;
     }
     const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
     if (!adapter) {
-      uewgFatal("Không lấy được GPU WebGPU", "navigator.gpu.requestAdapter() trả về null: trình duyệt có WebGPU nhưng không có adapter khả dụng (GPU đang bận/tắt, chế độ tiết kiệm pin, hoặc Safari iOS đã mất GPU process).\nThử tải lại trang hoặc đóng bớt tab đang dùng GPU.\n\nUA: " + (navigator.userAgent || ""));
+      uewgFatal("Could not get a WebGPU GPU adapter", "navigator.gpu.requestAdapter() returned null: the browser has WebGPU but no usable adapter (GPU busy/disabled, battery saver, or Safari iOS lost its GPU process).\nTry reloading the page or closing other GPU-heavy tabs.\n\nUA: " + (navigator.userAgent || ""));
       return 0;
     }
     const want = ["texture-compression-bc", "texture-compression-bc-sliced-3d", "float32-filterable", "float32-blendable", "rg11b10ufloat-renderable", "depth32float-stencil8",
@@ -30,13 +30,13 @@ const UEWG = {
     let device;
     try { device = await adapter.requestDevice({ requiredFeatures: features, requiredLimits: req }); }
     catch (e) {
-      uewgFatal("Không tạo được WebGPU device", String(e && e.message || e) + "\n\nUA: " + (navigator.userAgent || ""));
+      uewgFatal("Could not create a WebGPU device", String(e && e.message || e) + "\n\nUA: " + (navigator.userAgent || ""));
       return 0;
     }
     const canvas = Module.canvas || document.getElementById("canvas");
     const ctx = canvas && canvas.getContext("webgpu");
     if (!ctx) {
-      uewgFatal("Không tạo được WebGPU canvas", "canvas.getContext(\"webgpu\") trả về null.\n\nUA: " + (navigator.userAgent || ""));
+      uewgFatal("Could not create a WebGPU canvas", "canvas.getContext(\"webgpu\") returned null.\n\nUA: " + (navigator.userAgent || ""));
       return 0;
     }
     const format = navigator.gpu.getPreferredCanvasFormat();

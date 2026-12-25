@@ -16,25 +16,25 @@
     var lite = "[redacted-url]";
     var title, detail;
     if (!mem64 && ios) {
-      title = "Cần iOS 27.3 trở lên để chơi bản chính trên iPhone/iPad";
-      detail = "Bản chính dùng WebAssembly 64-bit (Memory64) và cần hơn 4 GB bộ nhớ wasm nên không có bản 32-bit.\n" +
-        "Safari trên iOS chỉ hỗ trợ Memory64 từ iOS 27.3 (14/12/2026); máy đang chạy iOS cũ hơn nên không tải được bản chính.\n\n" +
-        (gpu ? "Có thể thử bản nhẹ wasm32 (không cần Memory64, cùng dữ liệu game):\n" + lite
-             : "Bản nhẹ wasm32 cũng cần WebGPU, tức iOS 26 trở lên. Hãy cập nhật iOS hoặc chơi trên máy tính / Chrome Android 133+.");
+      title = "iOS 27.3 or newer is required for the main build on iPhone/iPad";
+      detail = "The main build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory, so there is no 32-bit version of it.\n" +
+        "Safari on iOS only supports Memory64 from iOS 27.3 (14 Dec 2026); this device is on an older iOS, so the main build cannot be loaded.\n\n" +
+        (gpu ? "You can try the lite wasm32 build instead (no Memory64 needed, same game data):\n" + lite
+             : "The lite wasm32 build still needs WebGPU, which means iOS 26 or newer. Update iOS, or play on a PC / Chrome on Android 133+.");
     } else if (!mem64 && android) {
-      title = "Chrome trên Android cần bản 133 trở lên cho bản chính";
-      detail = "Bản chính dùng WebAssembly 64-bit (Memory64) và cần hơn 4 GB bộ nhớ wasm nên không có bản 32-bit.\n" +
-        "Hãy cập nhật Chrome (Google Play) lên bản 133+, hoặc thử bản nhẹ wasm32 (máy cần nhiều RAM, tốt nhất 8 GB trở lên):\n" + lite;
+      title = "Chrome 133 or newer is required on Android for the main build";
+      detail = "The main build uses 64-bit WebAssembly memory (Memory64) and needs more than 4 GB of wasm memory, so there is no 32-bit version of it.\n" +
+        "Update Chrome from Google Play to 133+, or try the lite wasm32 build (needs plenty of RAM, 8 GB or more recommended):\n" + lite;
     } else if (!mem64) {
-      title = "Trình duyệt chưa hỗ trợ WebAssembly Memory64 (64-bit)";
-      detail = "Bản chính cần WebAssembly Memory64 (không có bản 32-bit vì cần hơn 4 GB bộ nhớ).\n" +
-        "Dùng Chrome/Edge 133+, Firefox 134+ hoặc Safari 27.3+ (iOS cần iOS 27.3+; Android cần Chrome 133+), hoặc thử bản nhẹ wasm32:\n" + lite;
+      title = "This browser does not support WebAssembly Memory64 (64-bit)";
+      detail = "The main build needs WebAssembly Memory64 (there is no 32-bit version of it because it needs more than 4 GB of memory).\n" +
+        "Use Chrome/Edge 133+, Firefox 134+ or Safari 27.3+ (iOS 27.3+; Android Chrome 133+), or try the lite wasm32 build:\n" + lite;
     } else if (!gpu && ios) {
-      title = "Cần iOS 26 trở lên (WebGPU) để chơi trên iPhone/iPad";
-      detail = "Safari trên iOS chỉ hỗ trợ WebGPU từ iOS 26. Bản chính lẫn bản nhẹ đều cần WebGPU; hãy cập nhật iOS/Safari hoặc chơi trên máy tính / Chrome Android.";
+      title = "iOS 26 or newer (WebGPU) is required on iPhone/iPad";
+      detail = "Safari on iOS only supports WebGPU from iOS 26. Both the main and the lite builds need WebGPU; update iOS/Safari, or play on a PC / Chrome on Android.";
     } else {
-      title = "Trình duyệt chưa hỗ trợ WebGPU";
-      detail = "Game cần WebGPU để vẽ 3D.\nDùng Chrome/Edge 113+ (Android cũng cần Chrome có WebGPU), Firefox 141+ hoặc Safari 26+ (macOS 26 / iOS 26 trở lên).";
+      title = "This browser does not support WebGPU";
+      detail = "The game needs WebGPU for 3D rendering.\nUse Chrome/Edge 113+ (Chrome on Android also needs WebGPU), Firefox 141+ or Safari 26+ (macOS 26 / iOS 26 or newer).";
     }
     if (window.uewError) window.uewError(title, detail + "\n\nUA: " + ua);
     else { try { document.getElementById("status").textContent = title; } catch (e) {} }

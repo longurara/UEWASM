@@ -92,7 +92,7 @@ addToLibrary({
       T.innerHTML = `<div class="ring"><div class="in"></div><b style="left:50%;top:6%">+</b><b style="left:94%;top:50%">+</b><b style="left:50%;top:94%">+</b><b style="left:6%;top:50%">+</b></div>` +
                     `<div class="knob">+</div><div class="btn menu"><b></b><b></b><b></b></div><div class="btn key">E</div>`;
       document.body.appendChild(T);
-      const ROT = document.createElement("div"); ROT.id = "uewRot"; ROT.textContent = "↻ Xoay ngang màn hình để chơi · Rotate to landscape";
+      const ROT = document.createElement("div"); ROT.id = "uewRot"; ROT.textContent = "↻ Rotate to landscape to play";
       document.body.appendChild(ROT);
       const E = { ring: T.querySelector(".ring"), knob: T.querySelector(".knob"), menu: T.querySelector(".menu"), key: T.querySelector(".key") };
       const bars = E.menu.querySelectorAll("b");
