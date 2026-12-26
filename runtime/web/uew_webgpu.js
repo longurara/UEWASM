@@ -40,11 +40,13 @@ const UEWG = {
       return 0;
     }
     const format = navigator.gpu.getPreferredCanvasFormat();
-    ctx.configure({ device, format, alphaMode: "opaque" });
+    // COPY_SRC lets the title-screen detector read back the small copyright band (see uewg_present)
+    ctx.configure({ device, format, alphaMode: "opaque", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
     const g = Module.uewg = {
       device, queue: device.queue, ctx, canvasFormat: format, o: [null], free: [], features: new Set(features), errors: 0,
       ring: device.createBuffer({ size: ringSize, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.VERTEX | GPUBufferUsage.INDEX | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }),
       ringPtr, enc: null, pass: null, blit: null, frames: 0, draws: 0, dummies: new Map(),
+      creditOn: false, creditDbg: typeof location !== "undefined" && /[?&]creditdbg=1(&|$)/.test(location.search),
     };
     g.errKinds = new Map();
     // a lost device (driver reset, Windows' GPU watchdog after a ~2 s frame, GPU process crash) leaves the canvas black
@@ -1424,7 +1426,7 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (n > 0) g.encoder().copyBufferToBuffer(s, soff, d, doff, n);
   },
 
-  // the port credit texture built by gpu_wgpu.c (premultiplied RGBA8); drawn over the final image in uewg_present
+  // the port credit texture built by gpu_wgpu.c (premultiplied RGBA8); drawn over the title screen in uewg_present
   uewg_overlay_credit__sig: 'viiiii',
   uewg_overlay_credit: function (w, h, ptr, x, y) {
     const g = Module.uewg;
@@ -1434,6 +1436,8 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       g.queue.writeTexture({ texture: tex }, HEAPU8.subarray(ptr, ptr + w * h * 4), { bytesPerRow: w * 4, rowsPerImage: h }, [w, h]);
       g.credit = { tex, view: tex.createView(), w, h, x, y };
       g.creditPipe = null; g.creditBg = null; g.creditVbuf = null; g.creditKey = "";
+      g.creditOn = false;
+      g.cd = { buf: null, bw: 0, bh: 0, busy: false, queued: null, last: -1e9, on: false };
     } catch (e) { if (g.errors++ < 40) console.log("[webgpu] credit overlay " + e.message); }
   },
 
@@ -1489,12 +1493,15 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (src) {
       let bg = g.blitGroups.get(src);
       if (!bg) { bg = g.device.createBindGroup({ layout: g.blit.getBindGroupLayout(0), entries: [{ binding: 0, resource: src }, { binding: 1, resource: g.blitSampler }] }); g.blitGroups.set(src, bg); }
-      const p = g.encoder().beginRenderPass({ colorAttachments: [{ view: g.ctx.getCurrentTexture().createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
+      const cv = g.ctx.canvas || Module.canvas, cw = cv ? cv.width : 1280, ch = cv ? cv.height : 720;
+      const dst = g.ctx.getCurrentTexture();
+      const p = g.encoder().beginRenderPass({ colorAttachments: [{ view: dst.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 1] }] });
       p.setPipeline(g.blit);
       p.setBindGroup(0, bg);
       p.draw(3);
-      // port credit (premultiplied RGBA8 texture built in gpu_wgpu.c), blended over the bottom-right of the frame
-      if (g.credit) {
+      // port credit (premultiplied RGBA8 texture built in gpu_wgpu.c), blended over the bottom-right of the frame;
+      // only shown while the game's title screen is up (detected below)
+      if (g.credit && g.creditOn) {
         try {
           if (!g.creditPipe) {
             const code = `struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
@@ -1516,7 +1523,6 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
             g.creditVbuf = g.device.createBuffer({ size: 96, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
             g.creditKey = "";
           }
-          const cv = g.ctx.canvas || Module.canvas, cw = cv ? cv.width : 1280, ch = cv ? cv.height : 720;
           const cr = g.credit, key = cw + "x" + ch + ":" + cr.x + "," + cr.y;
           if (key !== g.creditKey) {
             g.creditKey = key;
@@ -1526,11 +1532,81 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
               x1, y0, 1, 0, x1, y1, 1, 1, x0, y1, 0, 1]));
           }
           p.setPipeline(g.creditPipe); p.setBindGroup(0, g.creditBg); p.setVertexBuffer(0, g.creditVbuf); p.draw(6);
-        } catch (e) { if (g.errors++ < 40) console.log("[webgpu] credit draw " + e.message); g.credit = null; }
+        } catch (e) { if (g.errors++ < 40) console.log("[webgpu] credit draw " + e.message); g.credit = null; g.creditOn = false; }
       }
       p.end();
+      // The credit belongs to the main (title) screen only. The title screen prints the game's own copyright line
+      // "© Alliance Arts Inc." at the bottom-right; every 250 ms a thin band around that line is copied to a small
+      // staging buffer and matched against its 16x2 luminance-cell mask. The credit is shown only while it matches.
+      const cd = g.cd;
+      if (cd && g.credit && !cd.queued && !cd.busy && now - cd.last >= 250) {
+        try {
+          const s = ch / 720;
+          const right = Math.floor(ch * 1170 / 720) + (cw - Math.floor(ch * 16 / 9));
+          const BX0 = right - 132 * s, BX1 = right + 8 * s, BY0 = 588 * s, BY1 = 606 * s;
+          const x0 = Math.max(0, Math.floor(BX0)), x1 = Math.min(cw, Math.ceil(BX1));
+          const y0 = Math.max(0, Math.floor(BY0)), y1 = Math.min(ch, Math.ceil(BY1), g.credit.y);
+          const w = x1 - x0, h = y1 - y0;
+          if (w > 16 && h > 4) {
+            const bpr = (w * 4 + 255) & ~255;
+            if (!cd.buf || cd.bw !== bpr || cd.bh !== h) {
+              if (cd.buf) cd.buf.destroy();
+              cd.buf = g.device.createBuffer({ size: bpr * h, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+              cd.bw = bpr; cd.bh = h;
+            }
+            g.encoder().copyTextureToBuffer({ texture: dst, origin: { x: x0, y: y0 } },
+              { buffer: cd.buf, bytesPerRow: bpr, rowsPerImage: h }, { width: w, height: h, depthOrArrayLayers: 1 });
+            cd.queued = { buf: cd.buf, x0, y0, x1, y1, bpr, BX0, BX1, BY0, BY1 };
+            cd.last = now;
+          }
+        } catch (e) {
+          if (g.errors++ < 40) console.log("[webgpu] credit probe: " + (e && e.message || e));
+          cd.last = now;
+        }
+      }
     }
     g.flush(ringUsed);
+    if (g.cd && g.cd.queued) {
+      const cd = g.cd, meta = cd.queued;
+      cd.queued = null; cd.busy = true;
+      meta.buf.mapAsync(GPUMapMode.READ).then(() => {
+        cd.busy = false;
+        let score = 0;
+        try {
+          const px = new Uint8Array(meta.buf.getMappedRange());
+          let hit = 0, tot = 0, fp = 0, dark = 0;
+          for (let cy = 0; cy < 2; cy++) for (let cx = 0; cx < 16; cx++) {
+            const fx0 = meta.BX0 + (meta.BX1 - meta.BX0) * cx / 16, fx1 = meta.BX0 + (meta.BX1 - meta.BX0) * (cx + 1) / 16;
+            const fy0 = meta.BY0 + (meta.BY1 - meta.BY0) * cy / 2, fy1 = meta.BY0 + (meta.BY1 - meta.BY0) * (cy + 1) / 2;
+            let ax = Math.max(meta.x0, Math.round(fx0)), bx = Math.min(meta.x1, Math.round(fx1));
+            let ay = Math.max(meta.y0, Math.round(fy0)), by = Math.min(meta.y1, Math.round(fy1));
+            if (bx <= ax) bx = ax + 1;
+            if (by <= ay) by = ay + 1;
+            let sum = 0, n = 0;
+            for (let y = ay; y < by; y++) for (let x = ax; x < bx; x++) {
+              const i = (y - meta.y0) * meta.bpr + (x - meta.x0) * 4;
+              sum += px[i] + px[i + 1] + px[i + 2]; n++;
+            }
+            const lit = n && sum / (3 * n) > 110;
+            if ("00000000000000000101111101110110"[cy * 16 + cx] === "1") { tot++; if (lit) hit++; }
+            else { dark++; if (lit) fp++; }
+          }
+          score = hit / tot - fp / dark;
+        } catch (e) {
+          if (g.errors++ < 40) console.log("[webgpu] credit probe read: " + (e && e.message || e));
+        }
+        try { meta.buf.unmap(); } catch (_) {}
+        const prev = cd.on;
+        if (!cd.on && score >= 0.55) cd.on = true;
+        else if (cd.on && score <= 0.35) cd.on = false;
+        g.creditOn = cd.on;
+        if (g.creditDbg && cd.on !== prev)
+          console.log(`[credit] ${cd.on ? "shown" : "hidden"} (title screen score ${score.toFixed(2)})`);
+      }, e => {
+        cd.busy = false;
+        if (g.errors++ < 40) console.log("[webgpu] credit probe map: " + (e && e.message || e));
+      });
+    }
     if (g.expandTmp && g.expandTmp.length) { const tmp = g.expandTmp; g.expandTmp = []; g.queue.onSubmittedWorkDone().then(() => tmp.forEach(b => b.destroy())); }
     g.lastPass = null;
     // GPU side of the frame (only with ?gpuhitch=1): how long until the queue finished it

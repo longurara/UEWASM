@@ -3192,10 +3192,11 @@ static int uav_store(uint32_t f)
 
 /* ---- port credit: "Ported by Hikari (@longurara)" under the game's own "© Alliance Arts Inc." line ----
    The text and its 5x7 bitmap font live here in the wasm runtime; the RGBA texture is handed to uewg_present, which
-   blends it over the final canvas image of every frame, so the credit is part of the picture itself (screenshots,
-   video capture, fullscreen, mobile) rather than a page element. In a 1280x720 frame the game's copyright line spans
-   x 1046..1170, y 594..606, with the inner frame border at y 624; the credit is right-aligned to x 1170 with its top at
-   y 608 (14 px glyphs + outline fit in the 16 px band between them). */
+   blends it over the final canvas image while the game is on its title screen (uew_webgpu.js detects the title
+   screen's copyright line), so the credit is part of the picture itself (screenshots, video capture, fullscreen,
+   mobile) rather than a page element. In a 1280x720 frame the game's copyright line spans x 1046..1170, y 594..606,
+   with the inner frame border at y 624; the credit is right-aligned to x 1170 with its top at y 608 (14 px glyphs +
+   outline fit in the 16 px band between them). */
 typedef struct CreditGlyph { char c; uint8_t r[7]; } CreditGlyph;
 static const CreditGlyph credit_glyphs[] = {
     { 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
@@ -3278,8 +3279,10 @@ static void credit_overlay(int cw, int ch)
         p[0] = (uint8_t)(r + 0.5f); p[1] = (uint8_t)(g + 0.5f); p[2] = (uint8_t)(b + 0.5f); p[3] = (uint8_t)(a * 255.0f + 0.5f);
     }
     /* position: right edge under the game's copyright line, top just below it (reference 1280x720: x 1170, y 608;
-       its outline fits above the inner frame border at y 624) */
-    int right = (int)((long long)cw * 1170 / 1280), top = (int)((long long)ch * 608 / 720);
+       its outline fits above the inner frame border at y 624); right-anchored with the height scale so other aspect
+       ratios match the title screen's own bottom-right copyright line */
+    int right = (int)((long long)ch * 1170 / 720) + (cw - (int)((long long)ch * 16 / 9));
+    int top = (int)((long long)ch * 608 / 720);
     int tx = right - content - pad, ty = top - pad;
     if (tx < 0) tx = 0;
     if (ty < 0) ty = 0;
