@@ -82,6 +82,8 @@ void uewg_gen_mips(int tex);
 int uewg_readback_start(int kind, int id, int mip, int layer, int w, int h, int d, void* dst, int pitch, int slice, int rowbytes, int rows);
 int uewg_readback_done(int n);
 int uewg_pipe_ready(int id);
+/* the port credit drawn over the final canvas image (uew_webgpu.js) */
+void uewg_overlay_credit(int w, int h, const void* rgba, int x, int y);
 /* ?deferpipes=1: command stream recorded while new pipelines compile (uew_webgpu.js) */
 int uewg_defer_on(void);
 int uewg_defer_active(void);
@@ -3188,6 +3190,105 @@ static int uav_store(uint32_t f)
     return 0;
 }
 
+/* ---- port credit: "Ported by Hikari (@longurara)" under the game's own "© Alliance Arts Inc." line ----
+   The text and its 5x7 bitmap font live here in the wasm runtime; the RGBA texture is handed to uewg_present, which
+   blends it over the final canvas image of every frame, so the credit is part of the picture itself (screenshots,
+   video capture, fullscreen, mobile) rather than a page element. In a 1280x720 frame the game's copyright line spans
+   x 1046..1170, y 594..606, with the inner frame border at y 624; the credit is right-aligned to x 1170 with its top at
+   y 608 (14 px glyphs + outline fit in the 16 px band between them). */
+typedef struct CreditGlyph { char c; uint8_t r[7]; } CreditGlyph;
+static const CreditGlyph credit_glyphs[] = {
+    { 'P', { 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10 } },
+    { 'o', { 0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E } },
+    { 'r', { 0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10 } },
+    { 't', { 0x04, 0x04, 0x1E, 0x04, 0x04, 0x04, 0x03 } },
+    { 'e', { 0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E } },
+    { 'd', { 0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F } },
+    { 'b', { 0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E } },
+    { 'y', { 0x00, 0x00, 0x11, 0x11, 0x0F, 0x01, 0x0E } },
+    { 'H', { 0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11 } },
+    { 'i', { 0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E } },
+    { 'k', { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 } },
+    { 'a', { 0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F } },
+    { '(', { 0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02 } },
+    { '@', { 0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E } },
+    { 'l', { 0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E } },
+    { 'n', { 0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11 } },
+    { 'u', { 0x00, 0x00, 0x11, 0x11, 0x11, 0x11, 0x0F } },
+    { 'g', { 0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E } },
+    { ')', { 0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08 } },
+};
+static const CreditGlyph* credit_glyph(char c)
+{
+    for (size_t i = 0; i < sizeof credit_glyphs / sizeof *credit_glyphs; i++) if (credit_glyphs[i].c == c) return &credit_glyphs[i];
+    return NULL;
+}
+/* columns [lo, hi] a glyph actually uses; lo > hi for a blank (space) */
+static void credit_span(const CreditGlyph* g, int* lo, int* hi)
+{
+    int l = 5, h = -1;
+    if (g) for (int y = 0; y < 7; y++) for (int x = 0; x < 5; x++) if (g->r[y] & (1u << (4 - x))) { if (x < l) l = x; if (x > h) h = x; }
+    *lo = l; *hi = h;
+}
+static void credit_overlay(int cw, int ch)
+{
+    static const char text[] = "Ported by Hikari (@longurara)";
+    int n = (int)strlen(text);
+    int pp = ch >= 960 ? 3 : ch >= 640 ? 2 : 1;   /* texture pixels per font pixel */
+    int pad = pp;                                 /* dark outline thickness */
+    /* proportional layout: trimmed glyph width * pp, pp gap between glyphs, 3*pp for a space */
+    int content = 0, last_adv = 0;
+    for (int i = 0; i < n; i++) {
+        const CreditGlyph* g = credit_glyph(text[i]);
+        int lo, hi; credit_span(g, &lo, &hi);
+        int gw = g ? (hi - lo + 1) * pp + pp : 3 * pp;
+        content += gw; last_adv = gw;
+    }
+    content -= pp;                                /* no gap after the last glyph */
+    if (content <= 0) return;
+    int tw = content + 2 * pad, th = 7 * pp + 2 * pad;
+    uint8_t* cov = calloc((size_t)tw * th, 1);
+    uint8_t* px = calloc((size_t)tw * th * 4, 1);
+    if (!cov || !px) { free(cov); free(px); return; }
+    int pen = pad;
+    for (int i = 0; i < n; i++) {
+        const CreditGlyph* g = credit_glyph(text[i]);
+        int lo, hi; credit_span(g, &lo, &hi);
+        if (!g) { pen += 3 * pp; continue; }
+        for (int y = 0; y < 7; y++) for (int x = lo; x <= hi; x++) if (g->r[y] & (1u << (4 - x)))
+            for (int sy = 0; sy < pp; sy++) for (int sx = 0; sx < pp; sx++)
+                cov[(pad + y * pp + sy) * tw + pen + (x - lo) * pp + sx] = 1;
+        pen += (hi - lo + 1) * pp + pp;
+    }
+    /* premultiplied RGBA: black outline (glyph mask dilated by pad, shifted down a little) under soft white text */
+    for (int y = 0; y < th; y++) for (int x = 0; x < tw; x++) {
+        int on = cov[y * tw + x], sh = 0;
+        for (int dy = -pad; dy <= pad + pp && !sh; dy++) for (int dx = -pad; dx <= pad && !sh; dx++) {
+            int yy = y - dy, xx = x - dx;
+            if (yy >= 0 && yy < th && xx >= 0 && xx < tw && cov[yy * tw + xx]) sh = 1;
+        }
+        uint8_t* p = &px[(y * tw + x) * 4];
+        float r = 0, g = 0, b = 0, a = 0;
+        if (sh) a = 0.78f;
+        if (on) {
+            const float sa = 0.70f;
+            r = 255.0f * sa + r * (1.0f - sa); g = 255.0f * sa + g * (1.0f - sa); b = 255.0f * sa + b * (1.0f - sa);
+            a = sa + a * (1.0f - sa);
+        }
+        p[0] = (uint8_t)(r + 0.5f); p[1] = (uint8_t)(g + 0.5f); p[2] = (uint8_t)(b + 0.5f); p[3] = (uint8_t)(a * 255.0f + 0.5f);
+    }
+    /* position: right edge under the game's copyright line, top just below it (reference 1280x720: x 1170, y 608;
+       its outline fits above the inner frame border at y 624) */
+    int right = (int)((long long)cw * 1170 / 1280), top = (int)((long long)ch * 608 / 720);
+    int tx = right - content - pad, ty = top - pad;
+    if (tx < 0) tx = 0;
+    if (ty < 0) ty = 0;
+    if (tx + tw > cw) tx = cw > tw ? cw - tw : 0;
+    if (ty + th > ch) ty = ch > th ? ch - th : 0;
+    uewg_overlay_credit(tw, th, px, tx, ty);
+    free(cov); free(px);
+}
+
 static GpuBackend wgpu = { "WebGPU", res_create, res_upload, res_destroy, view_create, shader_create, state_create, layout_create,
                            clear_rtv, clear_dsv, draw, dispatch, copy, readback, present, NULL, clear_uav, gen_mips, view_destroy, forget,
                            timestamp, timestamp_get, uav_store };
@@ -3206,7 +3307,7 @@ GpuBackend* gpu_wgpu_backend(void)
         int r = ring ? uewg_init(w, h, ring, (int)ring_size) : 0;
         g_ok = r & 1;
         g_d32s8 = (r & 2) != 0;
-        if (g_ok) empty_bg = uewg_bindgroup_create(-1, 0, "[]");
+        if (g_ok) { empty_bg = uewg_bindgroup_create(-1, 0, "[]"); credit_overlay(w, h); }
     }
     return g_ok ? &wgpu : NULL;
 }

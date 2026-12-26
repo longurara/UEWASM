@@ -1424,6 +1424,19 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
     if (n > 0) g.encoder().copyBufferToBuffer(s, soff, d, doff, n);
   },
 
+  // the port credit texture built by gpu_wgpu.c (premultiplied RGBA8); drawn over the final image in uewg_present
+  uewg_overlay_credit__sig: 'viiiii',
+  uewg_overlay_credit: function (w, h, ptr, x, y) {
+    const g = Module.uewg;
+    if (!g || !g.device) return;
+    try {
+      const tex = g.device.createTexture({ size: [w, h], format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+      g.queue.writeTexture({ texture: tex }, HEAPU8.subarray(ptr, ptr + w * h * 4), { bytesPerRow: w * 4, rowsPerImage: h }, [w, h]);
+      g.credit = { tex, view: tex.createView(), w, h, x, y };
+      g.creditPipe = null; g.creditBg = null; g.creditVbuf = null; g.creditKey = "";
+    } catch (e) { if (g.errors++ < 40) console.log("[webgpu] credit overlay " + e.message); }
+  },
+
   uewg_present__sig: 'vii',
   uewg_present: function (view, ringUsed) {
     const g = Module.uewg;
@@ -1480,6 +1493,41 @@ fn small(v: u32, sh: u32) -> u32 { return fb(unpack2x16float(v << sh).x); }
       p.setPipeline(g.blit);
       p.setBindGroup(0, bg);
       p.draw(3);
+      // port credit (premultiplied RGBA8 texture built in gpu_wgpu.c), blended over the bottom-right of the frame
+      if (g.credit) {
+        try {
+          if (!g.creditPipe) {
+            const code = `struct V { @builtin(position) p: vec4<f32>, @location(0) uv: vec2<f32> };
+              @group(0) @binding(0) var t: texture_2d<f32>;
+              @group(0) @binding(1) var s: sampler;
+              @vertex fn vs(@location(0) p: vec2<f32>, @location(1) uv: vec2<f32>) -> V { var o: V; o.p = vec4<f32>(p, 0.0, 1.0); o.uv = uv; return o; }
+              @fragment fn fs(v: V) -> @location(0) vec4<f32> { return textureSampleLevel(t, s, v.uv, 0.0); }`;
+            const m = g.device.createShaderModule({ code });
+            const blend = { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
+                            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" } };
+            g.creditPipe = g.device.createRenderPipeline({ layout: "auto",
+              vertex: { module: m, entryPoint: "vs", buffers: [{ arrayStride: 16, attributes: [
+                { shaderLocation: 0, offset: 0, format: "float32x2" }, { shaderLocation: 1, offset: 8, format: "float32x2" }] }] },
+              fragment: { module: m, entryPoint: "fs", targets: [{ format: g.canvasFormat, blend }] },
+              primitive: { topology: "triangle-list" } });
+            g.creditSampler = g.creditSampler || g.device.createSampler({ magFilter: "nearest", minFilter: "nearest" });
+            g.creditBg = g.device.createBindGroup({ layout: g.creditPipe.getBindGroupLayout(0), entries: [
+              { binding: 0, resource: g.credit.view }, { binding: 1, resource: g.creditSampler }] });
+            g.creditVbuf = g.device.createBuffer({ size: 96, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+            g.creditKey = "";
+          }
+          const cv = g.ctx.canvas || Module.canvas, cw = cv ? cv.width : 1280, ch = cv ? cv.height : 720;
+          const cr = g.credit, key = cw + "x" + ch + ":" + cr.x + "," + cr.y;
+          if (key !== g.creditKey) {
+            g.creditKey = key;
+            const x0 = cr.x / cw * 2 - 1, x1 = (cr.x + cr.w) / cw * 2 - 1;
+            const y0 = 1 - cr.y / ch * 2, y1 = 1 - (cr.y + cr.h) / ch * 2;
+            g.queue.writeBuffer(g.creditVbuf, 0, new Float32Array([x0, y0, 0, 0, x1, y0, 1, 0, x0, y1, 0, 1,
+              x1, y0, 1, 0, x1, y1, 1, 1, x0, y1, 0, 1]));
+          }
+          p.setPipeline(g.creditPipe); p.setBindGroup(0, g.creditBg); p.setVertexBuffer(0, g.creditVbuf); p.draw(6);
+        } catch (e) { if (g.errors++ < 40) console.log("[webgpu] credit draw " + e.message); g.credit = null; }
+      }
       p.end();
     }
     g.flush(ringUsed);
